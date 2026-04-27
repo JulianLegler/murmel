@@ -1,0 +1,42 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { api, type Settings } from "$lib/api";
+
+  let { settings = $bindable(), onchange }: { settings: Settings; onchange: () => void } = $props();
+  let devices = $state<string[]>([]);
+
+  onMount(async () => {
+    devices = await api.listAudioDevices();
+  });
+</script>
+
+<label>
+  Hotkey: Ctrl +
+  <input bind:value={settings.hotkey.key} onchange={onchange} maxlength="10" />
+</label>
+<label>
+  Audio device:
+  <select bind:value={settings.audio_device} onchange={onchange}>
+    <option value={null}>System default</option>
+    {#each devices as d}<option value={d}>{d}</option>{/each}
+  </select>
+</label>
+<label>
+  Language:
+  <select bind:value={settings.language} onchange={onchange}>
+    <option value="auto">Auto</option>
+    <option value="de">Deutsch</option>
+    <option value="en">English</option>
+  </select>
+</label>
+<label>STT model: <input bind:value={settings.stt_model} onchange={onchange} /></label>
+<label>Refine model: <input bind:value={settings.refine_model} onchange={onchange} /></label>
+<label><input type="checkbox" bind:checked={settings.overlay_enabled} onchange={onchange} /> Overlay</label>
+<label><input type="checkbox" bind:checked={settings.start_beep} onchange={onchange} /> Start beep</label>
+<label><input type="checkbox" bind:checked={settings.end_beep} onchange={onchange} /> End beep</label>
+<label><input type="checkbox" bind:checked={settings.auto_start} onchange={onchange} /> Start with Windows</label>
+<label><input type="checkbox" bind:checked={settings.verbose_logging} onchange={onchange} /> Verbose logging</label>
+
+<style>
+  label { display: block; margin: 8px 0; }
+</style>
