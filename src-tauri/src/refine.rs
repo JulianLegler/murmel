@@ -51,11 +51,18 @@ struct ChatMsg {
     content: String,
 }
 
+pub struct RefineFallback {
+    pub base_url: String,
+    pub key_name: String,
+    pub default_model: String,
+}
+
 pub struct Refine {
     client: reqwest::Client,
     cfg: RefineConfig,
     secrets: Option<Arc<dyn SecretStore>>,
     key_name: Option<String>,
+    fallback: Option<RefineFallback>,
 }
 
 impl Refine {
@@ -68,6 +75,7 @@ impl Refine {
             cfg,
             secrets: None,
             key_name: None,
+            fallback: None,
         }
     }
 
@@ -77,25 +85,50 @@ impl Refine {
         self
     }
 
-    fn resolve_key(&self) -> Result<String, RefineError> {
+    pub fn with_fallback(mut self, fallback: RefineFallback) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    /// Returns (base_url, model, key) to use for this call.
+    /// Prefers the primary provider; falls back to OpenAI if the primary key
+    /// is missing but a fallback (typically OpenAI Chat Completions) is set.
+    fn resolve_provider(&self, preset: &Preset) -> Result<(String, String, String), RefineError> {
         if let (Some(s), Some(name)) = (&self.secrets, &self.key_name) {
-            match s.get(name) {
-                Ok(Some(k)) if !k.is_empty() => Ok(k),
-                _ => Err(RefineError::MissingKey),
+            if let Ok(Some(k)) = s.get(name) {
+                if !k.is_empty() {
+                    let model = preset
+                        .model_override
+                        .clone()
+                        .unwrap_or_else(|| self.cfg.default_model.clone());
+                    return Ok((self.cfg.base_url.clone(), model, k));
+                }
             }
         } else if !self.cfg.api_key.is_empty() {
-            Ok(self.cfg.api_key.clone())
-        } else {
-            Err(RefineError::MissingKey)
+            let model = preset
+                .model_override
+                .clone()
+                .unwrap_or_else(|| self.cfg.default_model.clone());
+            return Ok((self.cfg.base_url.clone(), model, self.cfg.api_key.clone()));
         }
+        if let (Some(fallback), Some(s)) = (&self.fallback, &self.secrets) {
+            if let Ok(Some(k)) = s.get(&fallback.key_name) {
+                if !k.is_empty() {
+                    let model = preset
+                        .model_override
+                        .clone()
+                        .unwrap_or_else(|| fallback.default_model.clone());
+                    tracing::info!(model = %model, "refine: using fallback provider");
+                    return Ok((fallback.base_url.clone(), model, k));
+                }
+            }
+        }
+        Err(RefineError::MissingKey)
     }
 
     pub async fn refine(&self, preset: &Preset, raw_text: &str) -> Result<String, RefineError> {
-        let key = self.resolve_key()?;
-        let model = preset
-            .model_override
-            .as_deref()
-            .unwrap_or(&self.cfg.default_model);
+        let (base_url, model, key) = self.resolve_provider(preset)?;
+        let model = model.as_str();
         let body = ChatReq {
             model,
             messages: vec![
@@ -110,7 +143,7 @@ impl Refine {
             ],
             temperature: 0.2,
         };
-        let url = format!("{}/v1/chat/completions", self.cfg.base_url);
+        let url = format!("{}/v1/chat/completions", base_url);
         let resp = self
             .client
             .post(url)

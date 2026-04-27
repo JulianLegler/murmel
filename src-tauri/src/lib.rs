@@ -11,7 +11,7 @@ mod pipeline;
 
 use crate::hotkey::HotkeyService;
 use crate::pipeline::{Pipeline, PipelineEvent};
-use crate::refine::{Refine, RefineConfig};
+use crate::refine::{Refine, RefineConfig, RefineFallback};
 use crate::secrets::{KeyringStore, SecretStore, KEY_OPENAI, KEY_OPENROUTER};
 use crate::settings::{HotkeyBinding, Settings};
 use crate::stt::{Stt, SttConfig};
@@ -151,7 +151,12 @@ pub fn run() {
             api_key: openrouter,
             default_model: settings.refine_model.clone(),
         })
-        .with_secret_source(secrets.clone(), KEY_OPENROUTER),
+        .with_secret_source(secrets.clone(), KEY_OPENROUTER)
+        .with_fallback(RefineFallback {
+            base_url: "https://api.openai.com".into(),
+            key_name: KEY_OPENAI.to_string(),
+            default_model: "gpt-4o-mini".to_string(),
+        }),
     );
 
     let settings_arc = Arc::new(Mutex::new(settings.clone()));
