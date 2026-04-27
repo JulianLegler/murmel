@@ -68,6 +68,52 @@ async fn list_audio_devices() -> Result<Vec<String>, String> {
     Ok(crate::audio::Recorder::list_input_devices())
 }
 
+/// Move the overlay window to the bottom-center of whichever monitor contains
+/// the cursor right now. Used to keep the indicator on the screen the user is
+/// actually working on.
+fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
+    let Some(overlay) = app.get_webview_window("overlay") else {
+        tracing::warn!("overlay window not found for repositioning");
+        return;
+    };
+    let cursor = match app.cursor_position() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "cursor_position failed");
+            return;
+        }
+    };
+    let monitors = match overlay.available_monitors() {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, "available_monitors failed");
+            return;
+        }
+    };
+    let target = monitors.iter().find(|m| {
+        let pos = m.position();
+        let size = m.size();
+        let x_min = pos.x as f64;
+        let y_min = pos.y as f64;
+        let x_max = x_min + size.width as f64;
+        let y_max = y_min + size.height as f64;
+        cursor.x >= x_min && cursor.x < x_max && cursor.y >= y_min && cursor.y < y_max
+    });
+    let Some(m) = target.or_else(|| monitors.first()) else {
+        return;
+    };
+    let scale = m.scale_factor();
+    let m_size = m.size();
+    let m_pos = m.position();
+    let w = 280.0 * scale;
+    let h = 50.0 * scale;
+    let x = m_pos.x as f64 + (m_size.width as f64 - w) / 2.0;
+    let y = m_pos.y as f64 + m_size.height as f64 - h - 40.0 * scale;
+    if let Err(e) = overlay.set_position(tauri::PhysicalPosition::new(x, y)) {
+        tracing::warn!(error = %e, "overlay set_position failed");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = logging::init(false);
@@ -242,6 +288,9 @@ pub fn run() {
                 refine.clone(),
                 settings_arc.clone(),
                 move |ev: PipelineEvent| {
+                    if matches!(ev, PipelineEvent::Recording { .. }) {
+                        reposition_overlay_to_cursor(&app_handle);
+                    }
                     let _ = app_handle.emit("pipeline", &ev);
                 },
             ));
