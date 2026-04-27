@@ -16,7 +16,9 @@ use crate::secrets::{KeyringStore, SecretStore, KEY_OPENAI, KEY_OPENROUTER};
 use crate::settings::Settings;
 use crate::stt::{Stt, SttConfig};
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Emitter, Manager};
 use tokio::sync::{mpsc, Mutex};
 
 pub struct AppState {
@@ -119,6 +121,75 @@ pub fn run() {
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
+
+            // Tray icon with active-preset submenu, Settings, Quit
+            let presets_snapshot: Vec<(String, String)> = {
+                let s = settings_arc.blocking_lock();
+                s.presets
+                    .presets
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .collect()
+            };
+            let mut preset_submenu = SubmenuBuilder::new(app, "Active Preset");
+            for (id, name) in &presets_snapshot {
+                preset_submenu =
+                    preset_submenu.text(format!("preset:{id}"), name.clone());
+            }
+            let preset_submenu = preset_submenu.build()?;
+
+            let settings_item = MenuItemBuilder::with_id("settings", "Settings…").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+            let menu = MenuBuilder::new(app)
+                .item(&preset_submenu)
+                .item(&PredefinedMenuItem::separator(app)?)
+                .item(&settings_item)
+                .item(&quit_item)
+                .build()?;
+
+            let settings_for_tray = settings_arc.clone();
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().unwrap().clone())
+                .menu(&menu)
+                .tooltip("Whisper")
+                .on_menu_event(move |app, event| {
+                    let id = event.id().0.as_str().to_string();
+                    if id == "quit" {
+                        app.exit(0);
+                        return;
+                    }
+                    if id == "settings" {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                        return;
+                    }
+                    if let Some(pid) = id.strip_prefix("preset:") {
+                        let pid = pid.to_string();
+                        let s = settings_for_tray.clone();
+                        std::thread::spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("rt");
+                            rt.block_on(async move {
+                                let mut g = s.lock().await;
+                                if let Err(e) = g.presets.set_active(&pid) {
+                                    tracing::warn!(error = %e, "set_active failed");
+                                    return;
+                                }
+                                if let Ok(path) = Settings::config_path() {
+                                    if let Err(e) = g.save(&path) {
+                                        tracing::warn!(error = %e, "settings save failed");
+                                    }
+                                }
+                            });
+                        });
+                    }
+                })
+                .build(app)?;
+
             let (hk_tx, hk_rx) = mpsc::unbounded_channel();
             let hk_service = match HotkeyService::start(&initial_hotkey, hk_tx) {
                 Ok(s) => Some(s),
