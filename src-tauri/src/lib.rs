@@ -3,6 +3,7 @@ mod presets;
 mod settings;
 mod secrets;
 mod stt;
+mod refine;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
