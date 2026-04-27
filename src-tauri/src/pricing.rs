@@ -25,30 +25,26 @@ pub fn whisper_cost_usd(seconds: f32) -> f32 {
     transcription_cost_usd("whisper-1", seconds, "")
 }
 
-/// USD cost for a transcription request. For per-minute models (whisper-1)
-/// the text is ignored; for token-based models (gpt-4o-(mini-)transcribe)
-/// we estimate audio tokens from duration and output tokens from `output`
-/// length.
+/// USD cost for a transcription request, using OpenAI's simplified
+/// per-minute rates from the public pricing page.
 ///
-/// Reference rates (per 1M tokens / per minute):
-///   whisper-1                : $0.006 / min flat
-///   gpt-4o-transcribe        : $2.50 in (audio+text), $10  out
-///   gpt-4o-mini-transcribe   : $1.25 in (audio+text), $5   out
+///   whisper-1                : $0.006 / min
+///   gpt-4o-transcribe        : $0.006 / min
+///   gpt-4o-mini-transcribe   : $0.003 / min
 ///
-/// Audio is billed at ~25 tokens/sec for the 4o family. Output is billed
-/// at the text-token rate; we approximate 1 token ≈ 4 characters.
-pub fn transcription_cost_usd(model: &str, seconds: f32, output: &str) -> f32 {
-    let stripped = model.strip_prefix("openai/").unwrap_or(model);
-    match stripped {
-        "whisper-1" => (seconds / 60.0) * 0.006,
-        "gpt-4o-transcribe" => token_priced(seconds, output, 2.50, 10.0),
-        "gpt-4o-mini-transcribe" => token_priced(seconds, output, 1.25, 5.0),
-        _ => (seconds / 60.0) * 0.006,
-    }
+/// `output` is currently unused — it's accepted to leave room for a
+/// per-token model later without churning callers.
+pub fn transcription_cost_usd(model: &str, seconds: f32, _output: &str) -> f32 {
+    let per_min = transcription_per_minute(model);
+    (seconds / 60.0) * per_min
 }
 
-fn token_priced(seconds: f32, output: &str, input_per_m: f32, output_per_m: f32) -> f32 {
-    let audio_tokens = seconds * 25.0;
-    let output_tokens = (output.chars().count() as f32 / 4.0).ceil();
-    audio_tokens * input_per_m / 1_000_000.0 + output_tokens * output_per_m / 1_000_000.0
+fn transcription_per_minute(model: &str) -> f32 {
+    let stripped = model.strip_prefix("openai/").unwrap_or(model);
+    match stripped {
+        "whisper-1" => 0.006,
+        "gpt-4o-transcribe" => 0.006,
+        "gpt-4o-mini-transcribe" => 0.003,
+        _ => 0.006,
+    }
 }
