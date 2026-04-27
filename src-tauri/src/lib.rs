@@ -40,10 +40,12 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, Str
 async fn save_settings(
     new: Settings,
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
     let path = Settings::config_path().map_err(|e| e.to_string())?;
     new.save(&path).map_err(|e| e.to_string())?;
     *state.settings.lock().await = new;
+    let _ = app.emit("presets_changed", ());
     Ok(())
 }
 
@@ -115,6 +117,7 @@ async fn set_active_preset(
     let path = Settings::config_path().map_err(|e| e.to_string())?;
     s.save(&path).map_err(|e| e.to_string())?;
     let _ = app.emit("active_preset_changed", &id);
+    let _ = app.emit("presets_changed", ());
     Ok(())
 }
 
@@ -345,6 +348,18 @@ pub fn run() {
             }
             spawn_cursor_passthrough_thread(app.handle().clone());
 
+            // Closing the main (settings) window only hides it, so the tray
+            // entry can re-open the same instance instead of finding nothing.
+            if let Some(main) = app.get_webview_window("main") {
+                let main_for_handler = main.clone();
+                main.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        let _ = main_for_handler.hide();
+                        api.prevent_close();
+                    }
+                });
+            }
+
             // Tray icon with active-preset submenu, Settings, Quit
             let presets_snapshot: Vec<(String, String)> = {
                 let s = settings_arc.blocking_lock();
@@ -384,7 +399,18 @@ pub fn run() {
                     if id == "settings" {
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.show();
+                            let _ = w.unminimize();
                             let _ = w.set_focus();
+                        } else {
+                            tracing::warn!("settings window not found; rebuilding");
+                            let _ = WebviewWindowBuilder::new(
+                                app,
+                                "main",
+                                WebviewUrl::App("/".into()),
+                            )
+                            .title("Whisper")
+                            .inner_size(800.0, 600.0)
+                            .build();
                         }
                         return;
                     }

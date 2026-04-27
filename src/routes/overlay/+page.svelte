@@ -99,11 +99,15 @@
   }
 
   let unlistenPreset: (() => void) | null = null;
+  let unlistenPresetsChanged: (() => void) | null = null;
   onMount(async () => {
     console.log("[overlay] mount, registering pipeline listener");
     await loadPresets();
     unlistenPreset = await listen<string>("active_preset_changed", (e) => {
       activeId = e.payload;
+    });
+    unlistenPresetsChanged = await listen("presets_changed", () => {
+      loadPresets();
     });
     unlisten = await listen<Ev>("pipeline", (e) => {
       console.log("[overlay] pipeline event", e.payload);
@@ -149,6 +153,7 @@
   onDestroy(() => {
     if (unlisten) unlisten();
     if (unlistenPreset) unlistenPreset();
+    if (unlistenPresetsChanged) unlistenPresetsChanged();
   });
 
   $effect(() => {
