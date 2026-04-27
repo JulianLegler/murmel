@@ -4,7 +4,9 @@ use crate::{
     hotkey::HotkeyEvent,
     inject, pricing,
     presets::Preset,
+    realtime::{self, RealtimeEvent, RealtimeSession},
     refine::{Refine, RefineError, StreamItem},
+    secrets::{SecretStore, KEY_OPENAI},
     settings::{PasteMode, Settings},
     stt::{Stt, SttError},
 };
@@ -31,8 +33,20 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
     refine: Arc<Refine>,
     settings: Arc<Mutex<Settings>>,
     history: Arc<HistoryStore>,
+    secrets: Arc<dyn SecretStore>,
     on_event: Arc<E>,
     cancel: Arc<AtomicBool>,
+}
+
+struct LiveCtx {
+    session: RealtimeSession,
+    transcript: Arc<std::sync::Mutex<String>>,
+}
+
+struct ActiveRecording {
+    rec: Recorder,
+    started: Instant,
+    live: Option<LiveCtx>,
 }
 
 impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
@@ -41,6 +55,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         refine: Arc<Refine>,
         settings: Arc<Mutex<Settings>>,
         history: Arc<HistoryStore>,
+        secrets: Arc<dyn SecretStore>,
         on_event: E,
     ) -> Self {
         Self {
@@ -48,6 +63,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine,
             settings,
             history,
+            secrets,
             on_event: Arc::new(on_event),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -57,16 +73,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         self.cancel.clone()
     }
 
-    /// Drives the recording state machine in toggle mode: each non-debounced
-    /// press toggles between not-recording and recording.
-    ///
-    /// (Hold-to-talk via Win32 `RegisterHotKey` doesn't work because the API
-    /// gives no release notification, and auto-repeat is unreliable for
-    /// modifier combinations. A real push-to-talk implementation would need a
-    /// low-level keyboard hook — out of scope for v1.)
     pub async fn run_loop(self: Arc<Self>, mut hk_rx: mpsc::UnboundedReceiver<HotkeyEvent>) {
         const DEBOUNCE: Duration = Duration::from_millis(400);
-        let mut current: Option<(Recorder, Instant)> = None;
+        let mut current: Option<ActiveRecording> = None;
         let mut last_toggle = Instant::now() - Duration::from_secs(60);
         loop {
             let timeout = tokio::time::sleep(Duration::from_secs(1));
@@ -79,98 +88,211 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     last_toggle = Instant::now();
 
                     if current.is_none() {
-                        let (lvl_tx, mut lvl_rx) = mpsc::unbounded_channel();
+                        let paste_mode = self.settings.lock().await.paste_mode;
                         let device = self.settings.lock().await.audio_device.clone();
-                        match Recorder::start(device.as_deref(), lvl_tx) {
-                            Ok(r) => {
-                                tracing::info!("recording started");
-                                (self.on_event)(PipelineEvent::Recording { level: 0.0 });
-                                // Drain the level channel and forward to the
-                                // frontend at ~30 Hz, taking the peak RMS in
-                                // each window so quiet samples don't squash
-                                // bursts.
-                                let on_event = self.on_event.clone();
-                                tokio::task::spawn_local(async move {
-                                    let mut peak: f32 = 0.0;
-                                    let mut tick = tokio::time::interval(
-                                        std::time::Duration::from_millis(33),
-                                    );
-                                    tick.set_missed_tick_behavior(
-                                        tokio::time::MissedTickBehavior::Skip,
-                                    );
-                                    loop {
-                                        tokio::select! {
-                                            ev = lvl_rx.recv() => {
-                                                match ev {
-                                                    Some(LevelEvent::Rms(v)) => {
-                                                        if v > peak { peak = v; }
-                                                    }
-                                                    None => break,
-                                                }
-                                            }
-                                            _ = tick.tick() => {
-                                                (on_event)(PipelineEvent::Recording { level: peak });
-                                                peak = 0.0;
-                                            }
-                                        }
-                                    }
-                                });
-                                current = Some((r, Instant::now()));
-                            }
+                        match self.start_recording(paste_mode, device).await {
+                            Ok(rec) => current = Some(rec),
                             Err(e) => {
-                                tracing::warn!(error = %e, "microphone start failed");
-                                (self.on_event)(PipelineEvent::Error {
-                                    message: format!("microphone: {e}"),
-                                });
+                                tracing::warn!(error = %e, "start recording failed");
+                                (self.on_event)(PipelineEvent::Error { message: e });
                             }
                         }
-                    } else if let Some((rec, _started)) = current.take() {
-                        let sample_rate = rec.sample_rate();
-                        let channels = rec.channels();
-                        let samples = rec.stop();
-                        let ms = duration_ms(&samples, sample_rate, channels);
-                        tracing::info!(ms, sample_rate, channels, "recording stopped");
-                        if ms < 300 {
-                            (self.on_event)(PipelineEvent::Done);
-                            continue;
-                        }
-                        let me = self.clone();
-                        tokio::task::spawn_local(async move {
-                            me.process(samples, sample_rate, channels).await
-                        });
-                        tracing::info!("process task spawned");
+                    } else if let Some(active) = current.take() {
+                        self.clone().stop_recording(active).await;
                     }
                 }
                 _ = &mut timeout => {
-                    // Esc-cancel during recording: drop the buffer without sending.
                     if current.is_some() && self.cancel.swap(false, Ordering::AcqRel) {
-                        if let Some((rec, _)) = current.take() {
+                        if let Some(active) = current.take() {
                             tracing::info!("recording cancelled by user");
-                            let _ = rec.stop();
+                            if let Some(live) = &active.live {
+                                live.session.close();
+                            }
+                            let _ = active.rec.stop();
                             (self.on_event)(PipelineEvent::Cancelled);
                             continue;
                         }
                     }
-                    if let Some((_, started)) = &current {
-                        if started.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS) {
-                            if let Some((rec, _)) = current.take() {
+                    if let Some(active) = &current {
+                        if active.started.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS) {
+                            if let Some(active) = current.take() {
                                 tracing::warn!("max recording duration reached, auto-stopping");
                                 (self.on_event)(PipelineEvent::Error {
                                     message: "Max duration reached".into(),
                                 });
-                                let sample_rate = rec.sample_rate();
-                                let channels = rec.channels();
-                                let samples = rec.stop();
-                                let me = self.clone();
-                                tokio::task::spawn_local(async move {
-                                    me.process(samples, sample_rate, channels).await
-                                });
+                                self.clone().stop_recording(active).await;
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    async fn start_recording(
+        self: &Arc<Self>,
+        paste_mode: PasteMode,
+        device: Option<String>,
+    ) -> Result<ActiveRecording, String> {
+        let (lvl_tx, mut lvl_rx) = mpsc::unbounded_channel();
+        let on_event_for_levels = self.on_event.clone();
+        tokio::task::spawn_local(async move {
+            let mut peak: f32 = 0.0;
+            let mut tick = tokio::time::interval(Duration::from_millis(33));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    ev = lvl_rx.recv() => {
+                        match ev {
+                            Some(LevelEvent::Rms(v)) => { if v > peak { peak = v; } }
+                            None => break,
+                        }
+                    }
+                    _ = tick.tick() => {
+                        (on_event_for_levels)(PipelineEvent::Recording { level: peak });
+                        peak = 0.0;
+                    }
+                }
+            }
+        });
+
+        match paste_mode {
+            PasteMode::Live => {
+                let key = self
+                    .secrets
+                    .get(KEY_OPENAI)
+                    .map_err(|e| e.to_string())?
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| "Set your OpenAI API key in Settings".to_string())?;
+                let model = "gpt-4o-mini-transcribe".to_string();
+                let (session, mut events) = RealtimeSession::start(key, model)
+                    .await
+                    .map_err(|e| format!("realtime: {e}"))?;
+                let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+                let rec = Recorder::start_with_chunk_sink(device.as_deref(), lvl_tx, Some(chunk_tx))
+                    .map_err(|e| format!("microphone: {e}"))?;
+                let sample_rate = rec.sample_rate();
+                let channels = rec.channels();
+                tracing::info!(sample_rate, channels, "live recording started");
+
+                // Drain raw audio chunks → resample → send to session.
+                let session_for_audio = session.clone();
+                tokio::task::spawn_local(async move {
+                    while let Some(chunk) = chunk_rx.recv().await {
+                        let pcm = realtime::resample_to_24k_pcm16(&chunk, sample_rate, channels);
+                        if !pcm.is_empty() {
+                            session_for_audio.send_audio(pcm);
+                        }
+                    }
+                });
+
+                // Drain server events → type deltas + accumulate transcript.
+                let transcript = Arc::new(std::sync::Mutex::new(String::new()));
+                let transcript_for_events = transcript.clone();
+                let on_event_for_events = self.on_event.clone();
+                tokio::task::spawn_local(async move {
+                    let mut ks = match inject::EnigoKeystroke::new() {
+                        Ok(k) => k,
+                        Err(e) => {
+                            (on_event_for_events)(PipelineEvent::Error {
+                                message: format!("keystroke: {e}"),
+                            });
+                            return;
+                        }
+                    };
+                    use crate::inject::Keystroke;
+                    while let Some(ev) = events.recv().await {
+                        match ev {
+                            RealtimeEvent::Delta(s) => {
+                                if let Err(e) = ks.type_text(&s) {
+                                    tracing::warn!(error = %e, "live type_text failed");
+                                }
+                                if let Ok(mut t) = transcript_for_events.lock() {
+                                    t.push_str(&s);
+                                }
+                            }
+                            RealtimeEvent::Completed(full) => {
+                                tracing::info!(len = full.len(), "live: transcription completed");
+                                if let Ok(mut t) = transcript_for_events.lock() {
+                                    if t.is_empty() {
+                                        *t = full;
+                                    }
+                                }
+                            }
+                            RealtimeEvent::Error(msg) => {
+                                tracing::warn!(error = %msg, "live: server error");
+                                (on_event_for_events)(PipelineEvent::Error {
+                                    message: format!("realtime: {msg}"),
+                                });
+                            }
+                            RealtimeEvent::Closed => break,
+                        }
+                    }
+                });
+
+                (self.on_event)(PipelineEvent::Recording { level: 0.0 });
+                Ok(ActiveRecording {
+                    rec,
+                    started: Instant::now(),
+                    live: Some(LiveCtx {
+                        session,
+                        transcript,
+                    }),
+                })
+            }
+            _ => {
+                let rec = Recorder::start(device.as_deref(), lvl_tx)
+                    .map_err(|e| format!("microphone: {e}"))?;
+                tracing::info!("recording started");
+                (self.on_event)(PipelineEvent::Recording { level: 0.0 });
+                Ok(ActiveRecording {
+                    rec,
+                    started: Instant::now(),
+                    live: None,
+                })
+            }
+        }
+    }
+
+    async fn stop_recording(self: Arc<Self>, active: ActiveRecording) {
+        let sample_rate = active.rec.sample_rate();
+        let channels = active.rec.channels();
+        let live = active.live;
+        let samples = active.rec.stop();
+        let ms = duration_ms(&samples, sample_rate, channels);
+        tracing::info!(ms, sample_rate, channels, "recording stopped");
+
+        if let Some(live) = live {
+            live.session.commit();
+            // Wait briefly for the server to flush remaining deltas + Completed.
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            live.session.close();
+            let typed = live.transcript.lock().map(|t| t.clone()).unwrap_or_default();
+            let audio_seconds = samples.len() as f32
+                / (sample_rate.max(1) as f32 * channels.max(1) as f32);
+            let cost = CostInfo {
+                audio_seconds,
+                stt_cost_usd: pricing::whisper_cost_usd(audio_seconds),
+                refine_model: Some("openai/gpt-4o-mini-transcribe".into()),
+                refine_input_tokens: None,
+                refine_output_tokens: None,
+                refine_cost_usd: None,
+            };
+            self.history.append(typed.clone(), typed.clone(), None, cost);
+            tracing::info!(text_len = typed.len(), "live: done");
+            (self.on_event)(PipelineEvent::Done);
+            return;
+        }
+
+        if ms < 300 {
+            (self.on_event)(PipelineEvent::Done);
+            return;
+        }
+        let me = self.clone();
+        tokio::task::spawn_local(async move {
+            me.process(samples, sample_rate, channels).await;
+        });
+        tracing::info!("process task spawned");
     }
 
     fn check_cancel(&self) -> bool {
@@ -217,7 +339,6 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "process: whisper failed");
-                let _logged = &e;
                 if let Some(dir) = dirs::data_dir().map(|d| d.join("whisper").join("failed")) {
                     let _ = std::fs::create_dir_all(&dir);
                     let ts = std::time::SystemTime::now()
@@ -237,7 +358,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 return;
             }
         };
-        if self.check_cancel() { return; }
+        if self.check_cancel() {
+            return;
+        }
         let preset_opt: Option<Preset> = {
             let s = self.settings.lock().await;
             s.presets.active().cloned()
@@ -262,7 +385,6 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 .unwrap_or(false);
 
         if should_stream {
-            // Streaming path: pipe refine deltas straight to the keyboard.
             let preset = preset_opt.clone().unwrap();
             (self.on_event)(PipelineEvent::Refining);
             match self.refine.refine_stream(&preset, &raw).await {
@@ -336,12 +458,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     (self.on_event)(PipelineEvent::Error {
                         message: "Refine key invalid/missing — pasting raw".into(),
                     });
-                    self.clipboard_paste(raw_for_history, raw, preset_name, cost).await;
+                    self.clipboard_paste(raw_for_history, raw, preset_name, cost)
+                        .await;
                     return;
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "stream start failed, falling back to clipboard");
-                    self.clipboard_paste(raw_for_history, raw, preset_name, cost).await;
+                    self.clipboard_paste(raw_for_history, raw, preset_name, cost)
+                        .await;
                     return;
                 }
             }
@@ -384,7 +508,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
             _ => raw,
         };
-        if self.check_cancel() { return; }
+        if self.check_cancel() {
+            return;
+        }
         self.clipboard_paste(raw_for_history, final_text, preset_name, cost)
             .await;
     }

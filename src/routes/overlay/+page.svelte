@@ -36,12 +36,21 @@
   async function togglePasteMode(e: MouseEvent) {
     e.stopPropagation();
     if (!settingsRef) return;
-    const next = settingsRef.paste_mode === "clipboard" ? "streaming" : "clipboard";
-    settingsRef.paste_mode = next;
+    const order = ["clipboard", "streaming", "live"] as const;
+    const idx = order.indexOf(settingsRef.paste_mode);
+    settingsRef.paste_mode = order[(idx + 1) % order.length];
     try {
       await api.saveSettings(settingsRef);
     } catch (err) {
       console.warn("[overlay] toggle paste_mode failed", err);
+    }
+  }
+
+  function modeLabel(mode: string): string {
+    switch (mode) {
+      case "live": return "🎙 Live";
+      case "streaming": return "⌨ Type";
+      default: return "📋 Paste";
     }
   }
 
@@ -175,10 +184,10 @@
     {#if settingsRef}
       <button
         class="mode-btn"
-        title="Paste mode (click to toggle)"
+        title="Paste mode (click to cycle)"
         onclick={togglePasteMode}
       >
-        {settingsRef.paste_mode === "streaming" ? "⌨ Type" : "📋 Paste"}
+        {modeLabel(settingsRef.paste_mode)}
       </button>
     {/if}
     <div class="preset-wrap">

@@ -34,8 +34,9 @@
 <label>
   Paste mode:
   <select bind:value={settings.paste_mode} onchange={onchange}>
-    <option value="clipboard">Clipboard (full text, fastest)</option>
-    <option value="streaming">Streaming (typed live as the LLM responds)</option>
+    <option value="clipboard">Clipboard — full text, pasted at end</option>
+    <option value="streaming">Streaming — typed as the LLM refines</option>
+    <option value="live">Live — typed while you're still speaking (Realtime API)</option>
   </select>
 </label>
 <label><input type="checkbox" bind:checked={settings.overlay_enabled} onchange={onchange} /> Overlay</label>

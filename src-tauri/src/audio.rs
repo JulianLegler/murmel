@@ -65,6 +65,14 @@ impl Recorder {
         device_name: Option<&str>,
         level_tx: mpsc::UnboundedSender<LevelEvent>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_chunk_sink(device_name, level_tx, None)
+    }
+
+    pub fn start_with_chunk_sink(
+        device_name: Option<&str>,
+        level_tx: mpsc::UnboundedSender<LevelEvent>,
+        chunk_sink: Option<mpsc::UnboundedSender<Vec<i16>>>,
+    ) -> anyhow::Result<Self> {
         let host = cpal::default_host();
         let device = match device_name {
             Some(name) => host
@@ -87,6 +95,9 @@ impl Recorder {
         let samples_w = samples.clone();
         let err_fn = |e| tracing::error!(error = ?e, "cpal stream error");
 
+        let chunk_sink_f32 = chunk_sink.clone();
+        let chunk_sink_i16 = chunk_sink.clone();
+        let chunk_sink_u16 = chunk_sink;
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 &config,
@@ -99,6 +110,9 @@ impl Recorder {
                     let r = rms(&chunk);
                     let _ = level_tx.send(LevelEvent::Rms(r));
                     samples_w.lock().unwrap().extend_from_slice(&chunk);
+                    if let Some(sink) = &chunk_sink_f32 {
+                        let _ = sink.send(chunk);
+                    }
                 },
                 err_fn,
                 None,
@@ -109,6 +123,9 @@ impl Recorder {
                     let r = rms(data);
                     let _ = level_tx.send(LevelEvent::Rms(r));
                     samples_w.lock().unwrap().extend_from_slice(data);
+                    if let Some(sink) = &chunk_sink_i16 {
+                        let _ = sink.send(data.to_vec());
+                    }
                 },
                 err_fn,
                 None,
@@ -120,6 +137,9 @@ impl Recorder {
                     let r = rms(&chunk);
                     let _ = level_tx.send(LevelEvent::Rms(r));
                     samples_w.lock().unwrap().extend_from_slice(&chunk);
+                    if let Some(sink) = &chunk_sink_u16 {
+                        let _ = sink.send(chunk);
+                    }
                 },
                 err_fn,
                 None,

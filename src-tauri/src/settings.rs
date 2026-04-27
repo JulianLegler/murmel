@@ -10,6 +10,9 @@ pub enum PasteMode {
     Clipboard,
     /// Type the refined text character by character as the LLM streams.
     Streaming,
+    /// Stream audio to OpenAI Realtime API and type transcript deltas live
+    /// while the user is still speaking. Skips the refine step.
+    Live,
 }
 
 impl Default for PasteMode {

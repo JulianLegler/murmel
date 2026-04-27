@@ -18,7 +18,7 @@ export type HotkeyBinding = {
   key: string;
 };
 
-export type PasteMode = "clipboard" | "streaming";
+export type PasteMode = "clipboard" | "streaming" | "live";
 
 export type Settings = {
   version: number;

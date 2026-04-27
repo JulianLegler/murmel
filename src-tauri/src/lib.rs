@@ -10,6 +10,7 @@ mod hotkey;
 mod history;
 mod pipeline;
 mod pricing;
+mod realtime;
 
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::hotkey::HotkeyDispatcher;
@@ -430,6 +431,7 @@ pub fn run() {
                 refine.clone(),
                 settings_arc.clone(),
                 history.clone(),
+                secrets.clone(),
                 move |ev: PipelineEvent| {
                     use std::sync::atomic::Ordering;
                     match &ev {
