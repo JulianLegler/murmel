@@ -18,7 +18,7 @@ use crate::stt::{Stt, SttConfig};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::{mpsc, Mutex};
 
 pub struct AppState {
@@ -121,6 +121,31 @@ pub fn run() {
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
+
+            // Overlay window — transparent, always-on-top, no decorations
+            let overlay = WebviewWindowBuilder::new(
+                app,
+                "overlay",
+                WebviewUrl::App("overlay".into()),
+            )
+            .title("Whisper Overlay")
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focused(false)
+            .inner_size(360.0, 90.0)
+            .build()?;
+            if let Some(monitor) = overlay.primary_monitor()? {
+                let s = monitor.size();
+                let scale = monitor.scale_factor();
+                let w = 360.0 * scale;
+                let h = 90.0 * scale;
+                let x = (s.width as f64 - w) / 2.0;
+                let y = s.height as f64 - h - 40.0 * scale;
+                let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+            }
 
             // Tray icon with active-preset submenu, Settings, Quit
             let presets_snapshot: Vec<(String, String)> = {
