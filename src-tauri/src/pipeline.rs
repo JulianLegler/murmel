@@ -52,39 +52,35 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         self.cancel.clone()
     }
 
-    /// Drives the recording state machine.
+    /// Drives the recording state machine in toggle mode: each non-debounced
+    /// press toggles between not-recording and recording.
     ///
-    /// On Windows, `global-hotkey` only fires `Pressed` events (Win32
-    /// `RegisterHotKey` has no release notification) and Windows auto-repeats
-    /// presses while a key is held (~30–50 ms apart). We use that to simulate
-    /// push-to-talk: any press starts recording (or extends a running one);
-    /// if we don't see another press within `RELEASE_GAP`, we infer the user
-    /// let go and stop+process.
+    /// (Hold-to-talk via Win32 `RegisterHotKey` doesn't work because the API
+    /// gives no release notification, and auto-repeat is unreliable for
+    /// modifier combinations. A real push-to-talk implementation would need a
+    /// low-level keyboard hook — out of scope for v1.)
     pub async fn run_loop(self: Arc<Self>, mut hk_rx: mpsc::UnboundedReceiver<HotkeyEvent>) {
-        const RELEASE_GAP: Duration = Duration::from_millis(180);
-        const POLL: Duration = Duration::from_millis(60);
-        let mut current: Option<(Recorder, mpsc::UnboundedReceiver<LevelEvent>, Instant, Instant)> =
-            None; // (recorder, level_rx, started, last_press)
+        const DEBOUNCE: Duration = Duration::from_millis(400);
+        let mut current: Option<(Recorder, mpsc::UnboundedReceiver<LevelEvent>, Instant)> = None;
+        let mut last_toggle = Instant::now() - Duration::from_secs(60);
         loop {
-            let timeout = tokio::time::sleep(POLL);
+            let timeout = tokio::time::sleep(Duration::from_secs(1));
             tokio::pin!(timeout);
             tokio::select! {
                 maybe_ev = hk_rx.recv() => {
                     let Some(ev) = maybe_ev else { break; };
                     if !matches!(ev, HotkeyEvent::Pressed) { continue; }
+                    if last_toggle.elapsed() < DEBOUNCE { continue; }
+                    last_toggle = Instant::now();
 
-                    if let Some((_, _, _, last)) = current.as_mut() {
-                        // already recording — refresh last-press timestamp
-                        *last = Instant::now();
-                    } else {
+                    if current.is_none() {
                         let (lvl_tx, lvl_rx) = mpsc::unbounded_channel();
                         let device = self.settings.lock().await.audio_device.clone();
                         match Recorder::start(device.as_deref(), lvl_tx) {
                             Ok(r) => {
                                 tracing::info!("recording started");
                                 (self.on_event)(PipelineEvent::Recording { level: 0.0 });
-                                let now = Instant::now();
-                                current = Some((r, lvl_rx, now, now));
+                                current = Some((r, lvl_rx, Instant::now()));
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "microphone start failed");
@@ -93,34 +89,38 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                 });
                             }
                         }
+                    } else if let Some((rec, _lvl_rx, _started)) = current.take() {
+                        let sample_rate = rec.sample_rate();
+                        let channels = rec.channels();
+                        let samples = rec.stop();
+                        let ms = duration_ms(&samples, sample_rate, channels);
+                        tracing::info!(ms, sample_rate, channels, "recording stopped");
+                        if ms < 300 {
+                            (self.on_event)(PipelineEvent::Done);
+                            continue;
+                        }
+                        let me = self.clone();
+                        tokio::task::spawn_local(async move {
+                            me.process(samples, sample_rate, channels).await
+                        });
+                        tracing::info!("process task spawned");
                     }
                 }
                 _ = &mut timeout => {
-                    if let Some((_, _, started, last_press)) = &current {
-                        let inferred_release = last_press.elapsed() >= RELEASE_GAP;
-                        let max_reached = started.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS);
-                        if inferred_release || max_reached {
-                            if let Some((rec, _lvl_rx, _, _)) = current.take() {
-                                if max_reached {
-                                    tracing::warn!("max recording duration reached, auto-stopping");
-                                    (self.on_event)(PipelineEvent::Error {
-                                        message: "Max duration reached".into(),
-                                    });
-                                }
+                    if let Some((_, _, started)) = &current {
+                        if started.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS) {
+                            if let Some((rec, _lvl_rx, _)) = current.take() {
+                                tracing::warn!("max recording duration reached, auto-stopping");
+                                (self.on_event)(PipelineEvent::Error {
+                                    message: "Max duration reached".into(),
+                                });
                                 let sample_rate = rec.sample_rate();
                                 let channels = rec.channels();
                                 let samples = rec.stop();
-                                let ms = duration_ms(&samples, sample_rate, channels);
-                                tracing::info!(ms, sample_rate, channels, "recording stopped");
-                                if ms < 300 {
-                                    (self.on_event)(PipelineEvent::Done);
-                                    continue;
-                                }
                                 let me = self.clone();
                                 tokio::task::spawn_local(async move {
                                     me.process(samples, sample_rate, channels).await
                                 });
-                                tracing::info!("process task spawned");
                             }
                         }
                     }
