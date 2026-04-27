@@ -4,8 +4,8 @@ use crate::{
     hotkey::HotkeyEvent,
     inject, pricing,
     presets::Preset,
-    refine::{Refine, RefineError},
-    settings::Settings,
+    refine::{Refine, RefineError, StreamItem},
+    settings::{PasteMode, Settings},
     stt::{Stt, SttError},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -253,6 +253,101 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_cost_usd: None,
         };
         cost.stt_cost_usd = pricing::whisper_cost_usd(cost.audio_seconds);
+
+        let paste_mode = self.settings.lock().await.paste_mode;
+        let should_stream = matches!(paste_mode, PasteMode::Streaming)
+            && preset_opt
+                .as_ref()
+                .map(|p| !p.skip_refine && !p.system_prompt.is_empty())
+                .unwrap_or(false);
+
+        if should_stream {
+            // Streaming path: pipe refine deltas straight to the keyboard.
+            let preset = preset_opt.clone().unwrap();
+            (self.on_event)(PipelineEvent::Refining);
+            match self.refine.refine_stream(&preset, &raw).await {
+                Ok((model, mut rx)) => {
+                    cost.refine_model = Some(model.clone());
+                    let mut ks = match inject::EnigoKeystroke::new() {
+                        Ok(k) => k,
+                        Err(e) => {
+                            (self.on_event)(PipelineEvent::Error {
+                                message: format!("keystroke: {e}"),
+                            });
+                            return;
+                        }
+                    };
+                    use crate::inject::Keystroke;
+                    let mut typed = String::new();
+                    let mut had_first = false;
+                    while let Some(item) = rx.recv().await {
+                        if self.cancel.swap(false, Ordering::AcqRel) {
+                            tracing::info!("streaming cancelled by user");
+                            (self.on_event)(PipelineEvent::Cancelled);
+                            return;
+                        }
+                        match item {
+                            Ok(StreamItem::Delta(content)) => {
+                                if !had_first {
+                                    had_first = true;
+                                    tracing::info!("process: streaming first chunk");
+                                }
+                                if let Err(e) = ks.type_text(&content) {
+                                    tracing::warn!(error = %e, "type_text failed mid-stream");
+                                    break;
+                                }
+                                typed.push_str(&content);
+                            }
+                            Ok(StreamItem::Usage(u)) => {
+                                cost.refine_input_tokens = Some(u.prompt_tokens);
+                                cost.refine_output_tokens = Some(u.completion_tokens);
+                                cost.refine_cost_usd = pricing::refine_cost_usd(
+                                    &model,
+                                    u.prompt_tokens,
+                                    u.completion_tokens,
+                                );
+                            }
+                            Ok(StreamItem::Done) => break,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "stream error");
+                                (self.on_event)(PipelineEvent::Error {
+                                    message: format!("refine stream: {e}"),
+                                });
+                                if !typed.is_empty() {
+                                    self.history.append(
+                                        raw_for_history,
+                                        typed,
+                                        preset_name,
+                                        cost,
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    self.history
+                        .append(raw_for_history, typed.clone(), preset_name, cost);
+                    tracing::info!(typed_len = typed.len(), "process: stream done");
+                    (self.on_event)(PipelineEvent::Done);
+                    return;
+                }
+                Err(RefineError::Auth) | Err(RefineError::MissingKey) => {
+                    tracing::warn!("streaming refine unavailable, falling back to clipboard mode");
+                    (self.on_event)(PipelineEvent::Error {
+                        message: "Refine key invalid/missing — pasting raw".into(),
+                    });
+                    self.clipboard_paste(raw_for_history, raw, preset_name, cost).await;
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "stream start failed, falling back to clipboard");
+                    self.clipboard_paste(raw_for_history, raw, preset_name, cost).await;
+                    return;
+                }
+            }
+        }
+
+        // Clipboard path (default).
         let final_text = match preset_opt {
             Some(p) if !p.skip_refine => {
                 (self.on_event)(PipelineEvent::Refining);
@@ -290,6 +385,17 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             _ => raw,
         };
         if self.check_cancel() { return; }
+        self.clipboard_paste(raw_for_history, final_text, preset_name, cost)
+            .await;
+    }
+
+    async fn clipboard_paste(
+        self: Arc<Self>,
+        raw_for_history: String,
+        final_text: String,
+        preset_name: Option<String>,
+        cost: CostInfo,
+    ) {
         let mut cb = match inject::ArboardClipboard::new() {
             Ok(c) => c,
             Err(e) => {

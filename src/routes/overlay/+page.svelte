@@ -1,7 +1,7 @@
 <script lang="ts">
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
-  import { api, type Preset } from "$lib/api";
+  import { api, type Preset, type Settings } from "$lib/api";
 
   type Ev =
     | { kind: "recording"; level: number }
@@ -20,14 +20,28 @@
   let presets = $state<Preset[]>([]);
   let activeId = $state<string | null>(null);
   let menuOpen = $state(false);
+  let settingsRef = $state<Settings | null>(null);
 
   async function loadPresets() {
     try {
       const s = await api.getSettings();
+      settingsRef = s;
       presets = s.presets.presets;
       activeId = s.presets.active_id;
     } catch (e) {
       console.warn("[overlay] loadPresets failed", e);
+    }
+  }
+
+  async function togglePasteMode(e: MouseEvent) {
+    e.stopPropagation();
+    if (!settingsRef) return;
+    const next = settingsRef.paste_mode === "clipboard" ? "streaming" : "clipboard";
+    settingsRef.paste_mode = next;
+    try {
+      await api.saveSettings(settingsRef);
+    } catch (err) {
+      console.warn("[overlay] toggle paste_mode failed", err);
     }
   }
 
@@ -158,6 +172,15 @@
         {/each}
       </div>
     {/if}
+    {#if settingsRef}
+      <button
+        class="mode-btn"
+        title="Paste mode (click to toggle)"
+        onclick={togglePasteMode}
+      >
+        {settingsRef.paste_mode === "streaming" ? "⌨ Type" : "📋 Paste"}
+      </button>
+    {/if}
     <div class="preset-wrap">
       <button
         class="preset-btn"
@@ -242,7 +265,8 @@
   .preset-wrap {
     position: relative;
   }
-  .preset-btn {
+  .preset-btn,
+  .mode-btn {
     background: rgba(255, 255, 255, 0.08);
     color: #ddd;
     border: none;
@@ -256,7 +280,8 @@
     gap: 4px;
     white-space: nowrap;
   }
-  .preset-btn:hover {
+  .preset-btn:hover,
+  .mode-btn:hover {
     background: rgba(255, 255, 255, 0.16);
     color: #fff;
   }

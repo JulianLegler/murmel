@@ -18,6 +18,8 @@ export type HotkeyBinding = {
   key: string;
 };
 
+export type PasteMode = "clipboard" | "streaming";
+
 export type Settings = {
   version: number;
   hotkey: HotkeyBinding;
@@ -31,6 +33,7 @@ export type Settings = {
   end_beep: boolean;
   auto_start: boolean;
   verbose_logging: boolean;
+  paste_mode: PasteMode;
   presets: PresetStore;
 };
 

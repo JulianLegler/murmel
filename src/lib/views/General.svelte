@@ -31,6 +31,13 @@
 </label>
 <label>STT model: <input bind:value={settings.stt_model} onchange={onchange} /></label>
 <label>Refine model: <input bind:value={settings.refine_model} onchange={onchange} /></label>
+<label>
+  Paste mode:
+  <select bind:value={settings.paste_mode} onchange={onchange}>
+    <option value="clipboard">Clipboard (full text, fastest)</option>
+    <option value="streaming">Streaming (typed live as the LLM responds)</option>
+  </select>
+</label>
 <label><input type="checkbox" bind:checked={settings.overlay_enabled} onchange={onchange} /> Overlay</label>
 <label><input type="checkbox" bind:checked={settings.start_beep} onchange={onchange} /> Start beep</label>
 <label><input type="checkbox" bind:checked={settings.end_beep} onchange={onchange} /> End beep</label>

@@ -3,6 +3,21 @@ use std::path::{Path, PathBuf};
 
 pub const CURRENT_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteMode {
+    /// Wait for full text, then paste via clipboard + Ctrl+V.
+    Clipboard,
+    /// Type the refined text character by character as the LLM streams.
+    Streaming,
+}
+
+impl Default for PasteMode {
+    fn default() -> Self {
+        PasteMode::Clipboard
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HotkeyBinding {
     pub modifiers: Vec<String>,
@@ -32,6 +47,8 @@ pub struct Settings {
     pub end_beep: bool,
     pub auto_start: bool,
     pub verbose_logging: bool,
+    #[serde(default)]
+    pub paste_mode: PasteMode,
     pub presets: crate::presets::PresetStore,
 }
 
@@ -52,6 +69,7 @@ impl Default for Settings {
             end_beep: true,
             auto_start: false,
             verbose_logging: false,
+            paste_mode: PasteMode::default(),
             presets,
         }
     }

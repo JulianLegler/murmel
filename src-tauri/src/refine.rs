@@ -36,6 +36,32 @@ struct ChatReq<'a> {
     model: &'a str,
     messages: Vec<Msg<'a>>,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+struct StreamChunk {
+    choices: Vec<StreamChoice>,
+    #[serde(default)]
+    usage: Option<TokenUsage>,
+}
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+}
+#[derive(Default, Deserialize)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +190,8 @@ impl Refine {
                 },
             ],
             temperature: 0.2,
+            stream: None,
+            stream_options: None,
         };
         let url = format!("{}/v1/chat/completions", base_url);
         let resp = self
@@ -196,6 +224,119 @@ impl Refine {
             401 => Err(RefineError::Auth),
             s => Err(RefineError::Server(format!("status {s}"))),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamItem {
+    Delta(String),
+    Usage(TokenUsage),
+    Done,
+}
+
+impl Refine {
+    /// Streaming refine. Returns the resolved model name plus a receiver that
+    /// yields content deltas as they arrive, then finally a `Done` (and
+    /// optionally `Usage` if the provider sent it).
+    pub async fn refine_stream(
+        &self,
+        preset: &Preset,
+        raw_text: &str,
+    ) -> Result<(String, tokio::sync::mpsc::UnboundedReceiver<Result<StreamItem, RefineError>>), RefineError>
+    {
+        let (base_url, model, key) = self.resolve_provider(preset)?;
+        let url = format!("{}/v1/chat/completions", base_url);
+        let body = ChatReq {
+            model: &model,
+            messages: vec![
+                Msg {
+                    role: "system",
+                    content: &preset.system_prompt,
+                },
+                Msg {
+                    role: "user",
+                    content: raw_text,
+                },
+            ],
+            temperature: 0.2,
+            stream: Some(true),
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+        };
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| RefineError::Network(e.to_string()))?;
+        match resp.status().as_u16() {
+            200 => {}
+            401 => return Err(RefineError::Auth),
+            s => return Err(RefineError::Server(format!("status {s}"))),
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let model_for_task = model.clone();
+        tokio::task::spawn_local(async move {
+            let mut buffer = String::new();
+            let mut resp = resp;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(bytes)) => {
+                        buffer.push_str(&String::from_utf8_lossy(&bytes));
+                        // SSE events are separated by \n\n
+                        while let Some(idx) = buffer.find("\n\n") {
+                            let event: String = buffer.drain(..idx + 2).collect();
+                            for line in event.lines() {
+                                let Some(payload) = line.strip_prefix("data: ") else {
+                                    continue;
+                                };
+                                if payload.trim() == "[DONE]" {
+                                    let _ = tx.send(Ok(StreamItem::Done));
+                                    return;
+                                }
+                                match serde_json::from_str::<StreamChunk>(payload) {
+                                    Ok(chunk) => {
+                                        if let Some(content) = chunk
+                                            .choices
+                                            .into_iter()
+                                            .next()
+                                            .and_then(|c| c.delta.content)
+                                        {
+                                            if !content.is_empty() {
+                                                let _ = tx.send(Ok(StreamItem::Delta(content)));
+                                            }
+                                        }
+                                        if let Some(usage) = chunk.usage {
+                                            let _ = tx.send(Ok(StreamItem::Usage(usage)));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            payload = %payload,
+                                            model = %model_for_task,
+                                            "stream chunk parse failed"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(Ok(StreamItem::Done));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(RefineError::Network(e.to_string())));
+                        return;
+                    }
+                }
+            }
+        });
+        Ok((model, rx))
     }
 }
 

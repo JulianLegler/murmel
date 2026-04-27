@@ -25,6 +25,7 @@ impl Clipboard for ArboardClipboard {
 
 pub trait Keystroke: Send + Sync {
     fn paste(&mut self) -> anyhow::Result<()>;
+    fn type_text(&mut self, text: &str) -> anyhow::Result<()>;
 }
 
 pub struct EnigoKeystroke(enigo::Enigo);
@@ -43,6 +44,11 @@ impl Keystroke for EnigoKeystroke {
         self.0.key(Key::Unicode('v'), Press)?;
         self.0.key(Key::Unicode('v'), Release)?;
         self.0.key(Key::Control, Release)?;
+        Ok(())
+    }
+    fn type_text(&mut self, text: &str) -> anyhow::Result<()> {
+        use enigo::Keyboard;
+        self.0.text(text)?;
         Ok(())
     }
 }
@@ -92,6 +98,9 @@ mod tests {
     impl Keystroke for FakeKs {
         fn paste(&mut self) -> anyhow::Result<()> {
             self.paste_count += 1;
+            Ok(())
+        }
+        fn type_text(&mut self, _text: &str) -> anyhow::Result<()> {
             Ok(())
         }
     }
