@@ -187,9 +187,9 @@
   }
   .pill {
     position: fixed;
-    top: 50%;
+    bottom: 14px;
     left: 50%;
-    transform: translate(-50%, -50%);
+    transform: translateX(-50%);
     background: rgba(20, 20, 20, 0.9);
     color: #fff;
     padding: 8px 16px;
