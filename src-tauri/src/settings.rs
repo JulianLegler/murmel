@@ -1,0 +1,140 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const CURRENT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HotkeyBinding {
+    pub modifiers: Vec<String>,
+    pub key: String,
+}
+
+impl Default for HotkeyBinding {
+    fn default() -> Self {
+        Self {
+            modifiers: vec!["Ctrl".into()],
+            key: "Space".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub version: u32,
+    pub hotkey: HotkeyBinding,
+    pub audio_device: Option<String>,
+    pub language: String,
+    pub stt_model: String,
+    pub refine_model: String,
+    pub active_preset_id: Option<String>,
+    pub overlay_enabled: bool,
+    pub start_beep: bool,
+    pub end_beep: bool,
+    pub auto_start: bool,
+    pub verbose_logging: bool,
+    pub presets: crate::presets::PresetStore,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let presets = crate::presets::PresetStore::with_defaults();
+        let active = presets.active_id.clone();
+        Self {
+            version: CURRENT_VERSION,
+            hotkey: HotkeyBinding::default(),
+            audio_device: None,
+            language: "auto".into(),
+            stt_model: "whisper-1".into(),
+            refine_model: "openai/gpt-4o-mini".into(),
+            active_preset_id: active,
+            overlay_enabled: true,
+            start_beep: true,
+            end_beep: true,
+            auto_start: false,
+            verbose_logging: false,
+            presets,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("parse: {0}")]
+    Parse(#[from] serde_json::Error),
+    #[error("unsupported config version: {0}")]
+    UnsupportedVersion(u32),
+}
+
+impl Settings {
+    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self, SettingsError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        #[derive(Deserialize)]
+        struct VersionTag {
+            version: u32,
+        }
+        let tag: VersionTag = serde_json::from_str(&raw)?;
+        if tag.version != CURRENT_VERSION {
+            return Err(SettingsError::UnsupportedVersion(tag.version));
+        }
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn config_path() -> Result<PathBuf, SettingsError> {
+        let base = dirs::data_dir().ok_or_else(|| {
+            SettingsError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no APPDATA",
+            ))
+        })?;
+        Ok(base.join("whisper").join("config.json"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut s = Settings::default();
+        s.language = "de".into();
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.language, "de");
+        assert_eq!(loaded.version, CURRENT_VERSION);
+    }
+
+    #[test]
+    fn load_missing_returns_default() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("missing.json");
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.version, CURRENT_VERSION);
+        assert_eq!(s.hotkey.key, "Space");
+    }
+
+    #[test]
+    fn load_unknown_version_errors() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"version": 99}"#).unwrap();
+        assert!(Settings::load(&path).is_err());
+    }
+}
