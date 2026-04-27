@@ -104,6 +104,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         tokio::task::spawn_local(async move {
                             me.process(samples, sample_rate, channels).await
                         });
+                        tracing::info!("process task spawned");
                     }
                 }
                 _ = &mut timeout => {
@@ -139,6 +140,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
     }
 
     async fn process(self: Arc<Self>, samples: Vec<i16>, sample_rate: u32, channels: u16) {
+        tracing::info!(samples = samples.len(), "process: starting");
         (self.on_event)(PipelineEvent::Transcribing);
         let wav = match encode_wav(&samples, sample_rate, channels) {
             Ok(b) => b,
@@ -150,8 +152,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
         };
         let wav_for_cache = wav.clone();
+        tracing::info!(bytes = wav.len(), "process: posting to whisper");
         let raw = match self.stt.transcribe(wav).await {
-            Ok(t) => t,
+            Ok(t) => {
+                tracing::info!(text_len = t.len(), "process: whisper ok");
+                t
+            }
             Err(SttError::Auth) => {
                 (self.on_event)(PipelineEvent::Error {
                     message: "Invalid OpenAI API key".into(),
