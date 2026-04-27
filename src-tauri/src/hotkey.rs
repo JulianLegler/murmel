@@ -3,6 +3,8 @@ use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy)]
@@ -11,41 +13,57 @@ pub enum HotkeyEvent {
     Released,
 }
 
-pub struct HotkeyService {
-    _mgr: GlobalHotKeyManager,
-    _hk: HotKey,
+/// Owns the single `GlobalHotKeyManager` and the single dispatcher thread
+/// that reads `GlobalHotKeyEvent::receiver()`. Multiple bindings each get
+/// their own `mpsc::UnboundedReceiver`; the dispatcher routes incoming
+/// events by hotkey id.
+pub struct HotkeyDispatcher {
+    mgr: GlobalHotKeyManager,
+    routes: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<HotkeyEvent>>>>,
 }
 
-impl HotkeyService {
-    pub fn start(
-        binding: &HotkeyBinding,
-        tx: mpsc::UnboundedSender<HotkeyEvent>,
-    ) -> anyhow::Result<Self> {
+impl HotkeyDispatcher {
+    pub fn new() -> anyhow::Result<Self> {
         let mgr = GlobalHotKeyManager::new()?;
-        let mods = parse_modifiers(&binding.modifiers)?;
-        let code = parse_code(&binding.key)?;
-        let hk = HotKey::new(Some(mods), code);
-        mgr.register(hk)?;
-        let id = hk.id();
+        let routes: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<HotkeyEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let routes_for_thread = routes.clone();
         std::thread::spawn(move || {
             let receiver = GlobalHotKeyEvent::receiver();
             for ev in receiver.iter() {
-                if ev.id == id {
-                    tracing::info!(state = ?ev.state, "hotkey event");
-                    let mapped = match ev.state {
-                        HotKeyState::Pressed => HotkeyEvent::Pressed,
-                        HotKeyState::Released => HotkeyEvent::Released,
-                    };
-                    if tx.send(mapped).is_err() {
-                        break;
-                    }
+                let mapped = match ev.state {
+                    HotKeyState::Pressed => HotkeyEvent::Pressed,
+                    HotKeyState::Released => HotkeyEvent::Released,
+                };
+                tracing::debug!(id = ev.id, state = ?ev.state, "hotkey event received");
+                let sender = {
+                    let map = routes_for_thread.lock().unwrap();
+                    map.get(&ev.id).cloned()
+                };
+                if let Some(tx) = sender {
+                    let _ = tx.send(mapped);
+                } else {
+                    tracing::debug!(id = ev.id, "hotkey event with no subscriber, dropping");
                 }
             }
         });
-        Ok(Self {
-            _mgr: mgr,
-            _hk: hk,
-        })
+        Ok(Self { mgr, routes })
+    }
+
+    pub fn register(
+        &self,
+        binding: &HotkeyBinding,
+    ) -> anyhow::Result<mpsc::UnboundedReceiver<HotkeyEvent>> {
+        let mods = parse_modifiers(&binding.modifiers)?;
+        let code = parse_code(&binding.key)?;
+        let modifiers_opt = if mods.is_empty() { None } else { Some(mods) };
+        let hk = HotKey::new(modifiers_opt, code);
+        self.mgr.register(hk)?;
+        let id = hk.id();
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.routes.lock().unwrap().insert(id, tx);
+        std::mem::forget(hk);
+        Ok(rx)
     }
 }
 

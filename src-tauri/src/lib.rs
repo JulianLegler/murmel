@@ -9,7 +9,7 @@ mod inject;
 mod hotkey;
 mod pipeline;
 
-use crate::hotkey::HotkeyService;
+use crate::hotkey::HotkeyDispatcher;
 use crate::pipeline::{Pipeline, PipelineEvent};
 use crate::refine::{Refine, RefineConfig, RefineFallback};
 use crate::secrets::{KeyringStore, SecretStore, KEY_OPENAI, KEY_OPENROUTER};
@@ -275,18 +275,17 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            let (hk_tx, hk_rx) = mpsc::unbounded_channel();
-            let hk_service = match HotkeyService::start(&initial_hotkey, hk_tx) {
-                Ok(s) => {
+            let dispatcher = HotkeyDispatcher::new().map_err(|e| e.to_string())?;
+            let hk_rx = match dispatcher.register(&initial_hotkey) {
+                Ok(rx) => {
                     tracing::info!(hotkey = ?initial_hotkey, "hotkey registered");
-                    Some(s)
+                    Some(rx)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "hotkey registration failed; continuing without push-to-talk");
                     None
                 }
             };
-            std::mem::forget(hk_service);
 
             let pipeline = Arc::new(Pipeline::new(
                 stt.clone(),
@@ -300,42 +299,43 @@ pub fn run() {
                 },
             ));
 
-            // Esc-to-cancel: a second global hotkey toggles the pipeline cancel flag.
-            // Aborts an in-flight recording (drops buffer, no API call) or an
-            // in-flight transcribe/refine (skips the paste).
+            // Esc-to-cancel: a second hotkey on the same dispatcher toggles
+            // the pipeline cancel flag.
             let cancel_handle = pipeline.cancel_handle();
-            let (esc_tx, mut esc_rx) = mpsc::unbounded_channel();
             let esc_binding = HotkeyBinding {
                 modifiers: vec![],
                 key: "Escape".into(),
             };
-            match HotkeyService::start(&esc_binding, esc_tx) {
-                Ok(svc) => {
+            match dispatcher.register(&esc_binding) {
+                Ok(mut esc_rx) => {
                     tracing::info!("esc cancel hotkey registered");
-                    std::mem::forget(svc);
+                    std::thread::spawn(move || {
+                        while let Some(ev) = esc_rx.blocking_recv() {
+                            if matches!(ev, crate::hotkey::HotkeyEvent::Pressed) {
+                                tracing::info!("esc pressed, requesting cancel");
+                                cancel_handle.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    });
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "esc cancel hotkey registration failed");
                 }
             }
-            std::thread::spawn(move || {
-                while let Some(ev) = esc_rx.blocking_recv() {
-                    if matches!(ev, crate::hotkey::HotkeyEvent::Pressed) {
-                        tracing::info!("esc pressed, requesting cancel");
-                        cancel_handle.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                }
-            });
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("pipeline runtime");
-                let local = tokio::task::LocalSet::new();
-                local.block_on(&rt, async move {
-                    pipeline.run_loop(hk_rx).await;
+            // Keep the dispatcher alive for the rest of the app's lifetime.
+            std::mem::forget(dispatcher);
+            if let Some(hk_rx) = hk_rx {
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("pipeline runtime");
+                    let local = tokio::task::LocalSet::new();
+                    local.block_on(&rt, async move {
+                        pipeline.run_loop(hk_rx).await;
+                    });
                 });
-            });
+            }
             Ok(())
         })
         .run(tauri::generate_context!())
