@@ -1,7 +1,8 @@
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use std::io::Cursor;
-
-pub const SAMPLE_RATE: u32 = 16_000;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
 pub fn rms(samples: &[i16]) -> f32 {
     if samples.is_empty() {
@@ -17,10 +18,10 @@ pub fn rms(samples: &[i16]) -> f32 {
     ((sum_sq / samples.len() as f64).sqrt() / i16::MAX as f64) as f32
 }
 
-pub fn encode_wav(samples: &[i16]) -> anyhow::Result<Vec<u8>> {
+pub fn encode_wav(samples: &[i16], sample_rate: u32, channels: u16) -> anyhow::Result<Vec<u8>> {
     let spec = WavSpec {
-        channels: 1,
-        sample_rate: SAMPLE_RATE,
+        channels,
+        sample_rate,
         bits_per_sample: 16,
         sample_format: SampleFormat::Int,
     };
@@ -35,14 +36,12 @@ pub fn encode_wav(samples: &[i16]) -> anyhow::Result<Vec<u8>> {
     Ok(buf.into_inner())
 }
 
-pub fn duration_ms(samples: &[i16]) -> u32 {
-    ((samples.len() as u64 * 1000) / SAMPLE_RATE as u64) as u32
+pub fn duration_ms(samples: &[i16], sample_rate: u32, channels: u16) -> u32 {
+    let frames = samples.len() as u64 / channels.max(1) as u64;
+    ((frames * 1000) / sample_rate.max(1) as u64) as u32
 }
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
-
+#[allow(dead_code)]
 pub enum LevelEvent {
     Rms(f32),
 }
@@ -50,6 +49,8 @@ pub enum LevelEvent {
 pub struct Recorder {
     _stream: cpal::Stream,
     samples: Arc<Mutex<Vec<i16>>>,
+    sample_rate: u32,
+    channels: u16,
 }
 
 impl Recorder {
@@ -75,13 +76,13 @@ impl Recorder {
                 .ok_or_else(|| anyhow::anyhow!("no default input device"))?,
         };
         let supported = device.default_input_config()?;
-        let config: cpal::StreamConfig = cpal::StreamConfig {
-            channels: 1,
-            sample_rate: cpal::SampleRate(SAMPLE_RATE),
-            buffer_size: cpal::BufferSize::Default,
-        };
+        let sample_rate = supported.sample_rate().0;
+        let channels = supported.channels();
+        tracing::info!(sample_rate, channels, format = ?supported.sample_format(), "using device config");
+
+        let config: cpal::StreamConfig = supported.config();
         let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(
-            SAMPLE_RATE as usize * 30,
+            sample_rate as usize * 30 * channels as usize,
         )));
         let samples_w = samples.clone();
         let err_fn = |e| tracing::error!(error = ?e, "cpal stream error");
@@ -129,7 +130,17 @@ impl Recorder {
         Ok(Self {
             _stream: stream,
             samples,
+            sample_rate,
+            channels,
         })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
     }
 
     pub fn stop(self) -> Vec<i16> {
@@ -144,11 +155,11 @@ impl Recorder {
 mod tests {
     use super::*;
 
-    fn sine(freq: f32, ms: u32) -> Vec<i16> {
-        let n = (SAMPLE_RATE as u64 * ms as u64 / 1000) as usize;
+    fn sine(freq: f32, ms: u32, sample_rate: u32) -> Vec<i16> {
+        let n = (sample_rate as u64 * ms as u64 / 1000) as usize;
         (0..n)
             .map(|i| {
-                let t = i as f32 / SAMPLE_RATE as f32;
+                let t = i as f32 / sample_rate as f32;
                 (f32::sin(2.0 * std::f32::consts::PI * freq * t) * (i16::MAX as f32) * 0.5) as i16
             })
             .collect()
@@ -161,19 +172,19 @@ mod tests {
 
     #[test]
     fn rms_of_half_amplitude_sine_about_0_35() {
-        let s = sine(440.0, 100);
+        let s = sine(440.0, 100, 16_000);
         let r = rms(&s);
         assert!((r - 0.354).abs() < 0.02, "got {r}");
     }
 
     #[test]
     fn wav_starts_with_riff_and_decodes_back() {
-        let s = sine(440.0, 50);
-        let bytes = encode_wav(&s).unwrap();
+        let s = sine(440.0, 50, 16_000);
+        let bytes = encode_wav(&s, 16_000, 1).unwrap();
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         let mut reader = hound::WavReader::new(Cursor::new(&bytes)).unwrap();
-        assert_eq!(reader.spec().sample_rate, SAMPLE_RATE);
+        assert_eq!(reader.spec().sample_rate, 16_000);
         assert_eq!(reader.spec().channels, 1);
         let decoded: Vec<i16> = reader.samples::<i16>().map(|x| x.unwrap()).collect();
         assert_eq!(decoded.len(), s.len());
@@ -181,6 +192,9 @@ mod tests {
 
     #[test]
     fn duration_ms_round_trips() {
-        assert_eq!(duration_ms(&vec![0i16; 8000]), 500);
+        // 8000 mono samples at 16kHz = 500ms
+        assert_eq!(duration_ms(&vec![0i16; 8000], 16_000, 1), 500);
+        // 8000 samples at 16kHz stereo (= 4000 frames) = 250ms
+        assert_eq!(duration_ms(&vec![0i16; 8000], 16_000, 2), 250);
     }
 }

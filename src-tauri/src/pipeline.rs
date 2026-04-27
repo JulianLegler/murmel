@@ -91,15 +91,19 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         }
                     } else if let Some((rec, _lvl_rx, _started)) = current.take() {
                         // stop
+                        let sample_rate = rec.sample_rate();
+                        let channels = rec.channels();
                         let samples = rec.stop();
-                        let ms = duration_ms(&samples);
-                        tracing::info!(ms, "recording stopped");
+                        let ms = duration_ms(&samples, sample_rate, channels);
+                        tracing::info!(ms, sample_rate, channels, "recording stopped");
                         if ms < 300 {
                             (self.on_event)(PipelineEvent::Done);
                             continue;
                         }
                         let me = self.clone();
-                        tokio::task::spawn_local(async move { me.process(samples).await });
+                        tokio::task::spawn_local(async move {
+                            me.process(samples, sample_rate, channels).await
+                        });
                     }
                 }
                 _ = &mut timeout => {
@@ -110,9 +114,13 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                 (self.on_event)(PipelineEvent::Error {
                                     message: "Max duration reached".into(),
                                 });
+                                let sample_rate = rec.sample_rate();
+                                let channels = rec.channels();
                                 let samples = rec.stop();
                                 let me = self.clone();
-                                tokio::task::spawn_local(async move { me.process(samples).await });
+                                tokio::task::spawn_local(async move {
+                                    me.process(samples, sample_rate, channels).await
+                                });
                             }
                         }
                     }
@@ -130,9 +138,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         }
     }
 
-    async fn process(self: Arc<Self>, samples: Vec<i16>) {
+    async fn process(self: Arc<Self>, samples: Vec<i16>, sample_rate: u32, channels: u16) {
         (self.on_event)(PipelineEvent::Transcribing);
-        let wav = match encode_wav(&samples) {
+        let wav = match encode_wav(&samples, sample_rate, channels) {
             Ok(b) => b,
             Err(e) => {
                 (self.on_event)(PipelineEvent::Error {
