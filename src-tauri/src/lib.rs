@@ -1,0 +1,278 @@
+mod logging;
+mod presets;
+mod settings;
+mod secrets;
+mod stt;
+mod refine;
+mod audio;
+mod inject;
+mod hotkey;
+mod pipeline;
+
+use crate::hotkey::HotkeyService;
+use crate::pipeline::{Pipeline, PipelineEvent};
+use crate::refine::{Refine, RefineConfig};
+use crate::secrets::{KeyringStore, SecretStore, KEY_OPENAI, KEY_OPENROUTER};
+use crate::settings::{HotkeyBinding, Settings};
+use crate::stt::{Stt, SttConfig};
+use std::sync::Arc;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::{mpsc, Mutex};
+
+pub struct AppState {
+    pub settings: Arc<Mutex<Settings>>,
+    pub secrets: Arc<dyn SecretStore>,
+}
+
+#[tauri::command]
+async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, String> {
+    Ok(state.settings.lock().await.clone())
+}
+
+#[tauri::command]
+async fn save_settings(
+    new: Settings,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let path = Settings::config_path().map_err(|e| e.to_string())?;
+    new.save(&path).map_err(|e| e.to_string())?;
+    *state.settings.lock().await = new;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_api_key(
+    name: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    state.secrets.get(&name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_api_key(
+    name: String,
+    value: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    if value.is_empty() {
+        state.secrets.delete(&name).map_err(|e| e.to_string())
+    } else {
+        state.secrets.set(&name, &value).map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+async fn list_audio_devices() -> Result<Vec<String>, String> {
+    Ok(crate::audio::Recorder::list_input_devices())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = logging::init(false);
+    tracing::info!("whisper starting");
+    let cfg_path = Settings::config_path().expect("config path");
+    let settings = Settings::load(&cfg_path).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "settings load failed, using defaults");
+        Settings::default()
+    });
+    tracing::info!(hotkey = ?settings.hotkey, "loaded settings");
+    let secrets: Arc<dyn SecretStore> = Arc::new(KeyringStore::new());
+    let openai = secrets.get(KEY_OPENAI).ok().flatten().unwrap_or_default();
+    let openrouter = secrets
+        .get(KEY_OPENROUTER)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let stt = Arc::new(
+        Stt::new(SttConfig {
+            base_url: "https://api.openai.com".into(),
+            api_key: openai,
+            model: settings.stt_model.clone(),
+            language: if settings.language == "auto" {
+                None
+            } else {
+                Some(settings.language.clone())
+            },
+        })
+        .with_secret_source(secrets.clone(), KEY_OPENAI),
+    );
+    let refine = Arc::new(
+        Refine::new(RefineConfig {
+            base_url: "https://openrouter.ai/api".into(),
+            api_key: openrouter,
+            default_model: settings.refine_model.clone(),
+        })
+        .with_secret_source(secrets.clone(), KEY_OPENROUTER),
+    );
+
+    let settings_arc = Arc::new(Mutex::new(settings.clone()));
+    let state = AppState {
+        settings: settings_arc.clone(),
+        secrets: secrets.clone(),
+    };
+
+    let initial_hotkey = settings.hotkey.clone();
+
+    tauri::Builder::default()
+        .manage(state)
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_store::Builder::default().build())
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            save_settings,
+            get_api_key,
+            set_api_key,
+            list_audio_devices
+        ])
+        .setup(move |app| {
+            let app_handle = app.handle().clone();
+
+            // Overlay window — transparent, always-on-top, no decorations
+            let overlay = WebviewWindowBuilder::new(
+                app,
+                "overlay",
+                WebviewUrl::App("overlay".into()),
+            )
+            .title("Whisper Overlay")
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focused(false)
+            .inner_size(360.0, 90.0)
+            .build()?;
+            if let Some(monitor) = overlay.primary_monitor()? {
+                let s = monitor.size();
+                let scale = monitor.scale_factor();
+                let w = 360.0 * scale;
+                let h = 90.0 * scale;
+                let x = (s.width as f64 - w) / 2.0;
+                let y = s.height as f64 - h - 40.0 * scale;
+                let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+            }
+
+            // Tray icon with active-preset submenu, Settings, Quit
+            let presets_snapshot: Vec<(String, String)> = {
+                let s = settings_arc.blocking_lock();
+                s.presets
+                    .presets
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .collect()
+            };
+            let mut preset_submenu = SubmenuBuilder::new(app, "Active Preset");
+            for (id, name) in &presets_snapshot {
+                preset_submenu =
+                    preset_submenu.text(format!("preset:{id}"), name.clone());
+            }
+            let preset_submenu = preset_submenu.build()?;
+
+            let settings_item = MenuItemBuilder::with_id("settings", "Settings…").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+            let menu = MenuBuilder::new(app)
+                .item(&preset_submenu)
+                .item(&PredefinedMenuItem::separator(app)?)
+                .item(&settings_item)
+                .item(&quit_item)
+                .build()?;
+
+            let settings_for_tray = settings_arc.clone();
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().unwrap().clone())
+                .menu(&menu)
+                .tooltip("Whisper")
+                .on_menu_event(move |app, event| {
+                    let id = event.id().0.as_str().to_string();
+                    if id == "quit" {
+                        app.exit(0);
+                        return;
+                    }
+                    if id == "settings" {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                        return;
+                    }
+                    if let Some(pid) = id.strip_prefix("preset:") {
+                        let pid = pid.to_string();
+                        let s = settings_for_tray.clone();
+                        std::thread::spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("rt");
+                            rt.block_on(async move {
+                                let mut g = s.lock().await;
+                                if let Err(e) = g.presets.set_active(&pid) {
+                                    tracing::warn!(error = %e, "set_active failed");
+                                    return;
+                                }
+                                if let Ok(path) = Settings::config_path() {
+                                    if let Err(e) = g.save(&path) {
+                                        tracing::warn!(error = %e, "settings save failed");
+                                    }
+                                }
+                            });
+                        });
+                    }
+                })
+                .build(app)?;
+
+            let (hk_tx, hk_rx) = mpsc::unbounded_channel();
+            let hk_service = match HotkeyService::start(&initial_hotkey, hk_tx) {
+                Ok(s) => {
+                    tracing::info!(hotkey = ?initial_hotkey, "hotkey registered");
+                    Some(s)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "hotkey registration failed; continuing without push-to-talk");
+                    None
+                }
+            };
+            std::mem::forget(hk_service);
+
+            let pipeline = Arc::new(Pipeline::new(
+                stt.clone(),
+                refine.clone(),
+                settings_arc.clone(),
+                move |ev: PipelineEvent| {
+                    let _ = app_handle.emit("pipeline", &ev);
+                },
+            ));
+
+            // Esc-to-cancel: a second global hotkey toggles the pipeline cancel flag.
+            let cancel_handle = pipeline.cancel_handle();
+            let (esc_tx, mut esc_rx) = mpsc::unbounded_channel();
+            let esc_binding = HotkeyBinding {
+                modifiers: vec![],
+                key: "Escape".into(),
+            };
+            let esc_service = HotkeyService::start(&esc_binding, esc_tx).ok();
+            std::mem::forget(esc_service);
+            std::thread::spawn(move || {
+                while let Some(ev) = esc_rx.blocking_recv() {
+                    if matches!(ev, crate::hotkey::HotkeyEvent::Pressed) {
+                        cancel_handle.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            });
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("pipeline runtime");
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, async move {
+                    pipeline.run_loop(hk_rx).await;
+                });
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

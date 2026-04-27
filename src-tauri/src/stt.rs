@@ -1,0 +1,222 @@
+use crate::secrets::SecretStore;
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SttError {
+    #[error("auth")]
+    Auth,
+    #[error("rate limited")]
+    RateLimited,
+    #[error("server error: {0}")]
+    Server(String),
+    #[error("network: {0}")]
+    Network(String),
+    #[error("missing api key")]
+    MissingKey,
+}
+
+#[derive(Deserialize)]
+struct WhisperResponse {
+    text: String,
+}
+
+#[derive(Clone)]
+pub struct SttConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub language: Option<String>,
+}
+
+pub struct Stt {
+    client: reqwest::Client,
+    cfg: SttConfig,
+    secrets: Option<Arc<dyn SecretStore>>,
+    key_name: Option<String>,
+}
+
+impl Stt {
+    pub fn new(cfg: SttConfig) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap(),
+            cfg,
+            secrets: None,
+            key_name: None,
+        }
+    }
+
+    pub fn with_secret_source(mut self, secrets: Arc<dyn SecretStore>, key_name: &str) -> Self {
+        self.secrets = Some(secrets);
+        self.key_name = Some(key_name.to_string());
+        self
+    }
+
+    fn resolve_key(&self) -> Result<String, SttError> {
+        if let (Some(s), Some(name)) = (&self.secrets, &self.key_name) {
+            match s.get(name) {
+                Ok(Some(k)) if !k.is_empty() => Ok(k),
+                _ => Err(SttError::MissingKey),
+            }
+        } else if !self.cfg.api_key.is_empty() {
+            Ok(self.cfg.api_key.clone())
+        } else {
+            Err(SttError::MissingKey)
+        }
+    }
+
+    pub async fn transcribe(&self, wav: Vec<u8>) -> Result<String, SttError> {
+        self.transcribe_with_retries(wav, 2).await
+    }
+
+    async fn transcribe_with_retries(
+        &self,
+        wav: Vec<u8>,
+        max_retries: u32,
+    ) -> Result<String, SttError> {
+        let mut attempt = 0u32;
+        loop {
+            match self.transcribe_once(wav.clone()).await {
+                Ok(t) => return Ok(t),
+                Err(SttError::Auth) => return Err(SttError::Auth),
+                Err(SttError::RateLimited) if attempt < 1 => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    attempt += 1;
+                }
+                Err(SttError::RateLimited) => return Err(SttError::RateLimited),
+                Err(e @ SttError::Server(_)) | Err(e @ SttError::Network(_))
+                    if attempt < max_retries =>
+                {
+                    let backoff = if attempt == 0 { 1 } else { 3 };
+                    tokio::time::sleep(Duration::from_secs(backoff)).await;
+                    tracing::warn!(error = %e, attempt, "stt retrying");
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn transcribe_once(&self, wav: Vec<u8>) -> Result<String, SttError> {
+        let key = self.resolve_key()?;
+        let url = format!("{}/v1/audio/transcriptions", self.cfg.base_url);
+        let mut form = reqwest::multipart::Form::new()
+            .text("model", self.cfg.model.clone())
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(wav)
+                    .file_name("audio.wav")
+                    .mime_str("audio/wav")
+                    .unwrap(),
+            );
+        if let Some(lang) = &self.cfg.language {
+            form = form.text("language", lang.clone());
+        }
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(&key)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| SttError::Network(e.to_string()))?;
+        match resp.status().as_u16() {
+            200 => {
+                let body: WhisperResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| SttError::Network(e.to_string()))?;
+                Ok(body.text)
+            }
+            401 => Err(SttError::Auth),
+            429 => Err(SttError::RateLimited),
+            s if s >= 500 => Err(SttError::Server(format!("status {s}"))),
+            s => Err(SttError::Server(format!("unexpected status {s}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mockito::Server;
+
+    fn cfg(url: String) -> SttConfig {
+        SttConfig {
+            base_url: url,
+            api_key: "sk-test".into(),
+            model: "whisper-1".into(),
+            language: Some("de".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn success_returns_text() {
+        let mut s = Server::new_async().await;
+        let _m = s
+            .mock("POST", "/v1/audio/transcriptions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"text":"hello world"}"#)
+            .create_async()
+            .await;
+        let stt = Stt::new(cfg(s.url()));
+        let r = stt.transcribe(vec![0u8; 16]).await.unwrap();
+        assert_eq!(r, "hello world");
+    }
+
+    #[tokio::test]
+    async fn auth_error_no_retry() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/audio/transcriptions")
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        let stt = Stt::new(cfg(s.url()));
+        assert!(matches!(
+            stt.transcribe(vec![0u8; 16]).await,
+            Err(SttError::Auth)
+        ));
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn server_5xx_retries_then_fails() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/audio/transcriptions")
+            .with_status(502)
+            .expect(3)
+            .create_async()
+            .await;
+        let stt = Stt::new(cfg(s.url()));
+        assert!(matches!(
+            stt.transcribe(vec![0u8; 16]).await,
+            Err(SttError::Server(_))
+        ));
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn rate_limit_one_retry_then_fails() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/audio/transcriptions")
+            .with_status(429)
+            .expect(2)
+            .create_async()
+            .await;
+        let stt = Stt::new(cfg(s.url()));
+        assert!(matches!(
+            stt.transcribe(vec![0u8; 16]).await,
+            Err(SttError::RateLimited)
+        ));
+        m.assert_async().await;
+    }
+}

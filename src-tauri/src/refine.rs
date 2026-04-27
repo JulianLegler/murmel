@@ -1,0 +1,229 @@
+use crate::presets::Preset;
+use crate::secrets::SecretStore;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RefineError {
+    #[error("auth")]
+    Auth,
+    #[error("server: {0}")]
+    Server(String),
+    #[error("network: {0}")]
+    Network(String),
+    #[error("empty response")]
+    Empty,
+    #[error("missing api key")]
+    MissingKey,
+}
+
+#[derive(Clone)]
+pub struct RefineConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub default_model: String,
+}
+
+#[derive(Serialize)]
+struct Msg<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatReq<'a> {
+    model: &'a str,
+    messages: Vec<Msg<'a>>,
+    temperature: f32,
+}
+
+#[derive(Deserialize)]
+struct ChatResp {
+    choices: Vec<Choice>,
+}
+#[derive(Deserialize)]
+struct Choice {
+    message: ChatMsg,
+}
+#[derive(Deserialize)]
+struct ChatMsg {
+    content: String,
+}
+
+pub struct Refine {
+    client: reqwest::Client,
+    cfg: RefineConfig,
+    secrets: Option<Arc<dyn SecretStore>>,
+    key_name: Option<String>,
+}
+
+impl Refine {
+    pub fn new(cfg: RefineConfig) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap(),
+            cfg,
+            secrets: None,
+            key_name: None,
+        }
+    }
+
+    pub fn with_secret_source(mut self, secrets: Arc<dyn SecretStore>, key_name: &str) -> Self {
+        self.secrets = Some(secrets);
+        self.key_name = Some(key_name.to_string());
+        self
+    }
+
+    fn resolve_key(&self) -> Result<String, RefineError> {
+        if let (Some(s), Some(name)) = (&self.secrets, &self.key_name) {
+            match s.get(name) {
+                Ok(Some(k)) if !k.is_empty() => Ok(k),
+                _ => Err(RefineError::MissingKey),
+            }
+        } else if !self.cfg.api_key.is_empty() {
+            Ok(self.cfg.api_key.clone())
+        } else {
+            Err(RefineError::MissingKey)
+        }
+    }
+
+    pub async fn refine(&self, preset: &Preset, raw_text: &str) -> Result<String, RefineError> {
+        let key = self.resolve_key()?;
+        let model = preset
+            .model_override
+            .as_deref()
+            .unwrap_or(&self.cfg.default_model);
+        let body = ChatReq {
+            model,
+            messages: vec![
+                Msg {
+                    role: "system",
+                    content: &preset.system_prompt,
+                },
+                Msg {
+                    role: "user",
+                    content: raw_text,
+                },
+            ],
+            temperature: 0.2,
+        };
+        let url = format!("{}/v1/chat/completions", self.cfg.base_url);
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| RefineError::Network(e.to_string()))?;
+        match resp.status().as_u16() {
+            200 => {
+                let parsed: ChatResp = resp
+                    .json()
+                    .await
+                    .map_err(|e| RefineError::Network(e.to_string()))?;
+                let txt = parsed
+                    .choices
+                    .into_iter()
+                    .next()
+                    .map(|c| c.message.content)
+                    .ok_or(RefineError::Empty)?;
+                Ok(txt.trim().to_string())
+            }
+            401 => Err(RefineError::Auth),
+            s => Err(RefineError::Server(format!("status {s}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presets::Preset;
+    use mockito::Server;
+
+    fn cfg(url: String) -> RefineConfig {
+        RefineConfig {
+            base_url: url,
+            api_key: "x".into(),
+            default_model: "openai/gpt-4o-mini".into(),
+        }
+    }
+    fn preset() -> Preset {
+        Preset {
+            id: "id".into(),
+            name: "Clean-up".into(),
+            system_prompt: "Clean it.".into(),
+            model_override: None,
+            skip_refine: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn success_returns_trimmed_content() {
+        let mut s = Server::new_async().await;
+        let _m = s
+            .mock("POST", "/v1/chat/completions")
+            .with_status(200)
+            .with_body(r#"{"choices":[{"message":{"content":"  refined  "}}]}"#)
+            .create_async()
+            .await;
+        let r = Refine::new(cfg(s.url()))
+            .refine(&preset(), "hello")
+            .await
+            .unwrap();
+        assert_eq!(r, "refined");
+    }
+
+    #[tokio::test]
+    async fn auth_error_propagates() {
+        let mut s = Server::new_async().await;
+        let _m = s
+            .mock("POST", "/v1/chat/completions")
+            .with_status(401)
+            .create_async()
+            .await;
+        let e = Refine::new(cfg(s.url()))
+            .refine(&preset(), "hello")
+            .await
+            .unwrap_err();
+        assert!(matches!(e, RefineError::Auth));
+    }
+
+    #[tokio::test]
+    async fn empty_choices_errors() {
+        let mut s = Server::new_async().await;
+        let _m = s
+            .mock("POST", "/v1/chat/completions")
+            .with_status(200)
+            .with_body(r#"{"choices":[]}"#)
+            .create_async()
+            .await;
+        let e = Refine::new(cfg(s.url()))
+            .refine(&preset(), "hello")
+            .await
+            .unwrap_err();
+        assert!(matches!(e, RefineError::Empty));
+    }
+
+    #[tokio::test]
+    async fn uses_preset_model_override_when_set() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/chat/completions")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"model":"custom/model"}"#.into(),
+            ))
+            .with_status(200)
+            .with_body(r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+            .create_async()
+            .await;
+        let mut p = preset();
+        p.model_override = Some("custom/model".into());
+        Refine::new(cfg(s.url())).refine(&p, "hi").await.unwrap();
+        m.assert_async().await;
+    }
+}

@@ -1,0 +1,122 @@
+pub trait Clipboard: Send + Sync {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>>;
+    fn set_text(&mut self, s: &str) -> anyhow::Result<()>;
+}
+
+pub struct ArboardClipboard(arboard::Clipboard);
+impl ArboardClipboard {
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self(arboard::Clipboard::new()?))
+    }
+}
+impl Clipboard for ArboardClipboard {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        match self.0.get_text() {
+            Ok(s) => Ok(Some(s)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn set_text(&mut self, s: &str) -> anyhow::Result<()> {
+        self.0.set_text(s.to_string())?;
+        Ok(())
+    }
+}
+
+pub trait Keystroke: Send + Sync {
+    fn paste(&mut self) -> anyhow::Result<()>;
+}
+
+pub struct EnigoKeystroke(enigo::Enigo);
+impl EnigoKeystroke {
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self(enigo::Enigo::new(&enigo::Settings::default())?))
+    }
+}
+impl Keystroke for EnigoKeystroke {
+    fn paste(&mut self) -> anyhow::Result<()> {
+        use enigo::{
+            Direction::{Press, Release},
+            Key, Keyboard,
+        };
+        self.0.key(Key::Control, Press)?;
+        self.0.key(Key::Unicode('v'), Press)?;
+        self.0.key(Key::Unicode('v'), Release)?;
+        self.0.key(Key::Control, Release)?;
+        Ok(())
+    }
+}
+
+pub async fn inject(
+    text: &str,
+    cb: &mut dyn Clipboard,
+    ks: &mut dyn Keystroke,
+) -> anyhow::Result<()> {
+    let prev = cb.get_text().ok().flatten();
+    cb.set_text(text)?;
+    if let Err(e) = ks.paste() {
+        tracing::warn!(error = ?e, "keystroke paste failed");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    if let Some(prev) = prev {
+        if let Err(e) = cb.set_text(&prev) {
+            tracing::warn!(error = ?e, "clipboard restore failed");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeCb {
+        text: Option<String>,
+        history: Vec<Option<String>>,
+    }
+    impl Clipboard for FakeCb {
+        fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+            Ok(self.text.clone())
+        }
+        fn set_text(&mut self, s: &str) -> anyhow::Result<()> {
+            self.text = Some(s.into());
+            self.history.push(self.text.clone());
+            Ok(())
+        }
+    }
+    #[derive(Default)]
+    struct FakeKs {
+        paste_count: u32,
+    }
+    impl Keystroke for FakeKs {
+        fn paste(&mut self) -> anyhow::Result<()> {
+            self.paste_count += 1;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn inject_sets_then_restores_clipboard() {
+        let mut cb = FakeCb {
+            text: Some("OLD".into()),
+            history: vec![],
+        };
+        let mut ks = FakeKs::default();
+        inject("NEW", &mut cb, &mut ks).await.unwrap();
+        assert_eq!(ks.paste_count, 1);
+        assert_eq!(cb.text.as_deref(), Some("OLD"));
+        assert!(cb.history.iter().any(|s| s.as_deref() == Some("NEW")));
+    }
+
+    #[tokio::test]
+    async fn inject_with_no_prior_clipboard_leaves_text() {
+        let mut cb = FakeCb {
+            text: None,
+            history: vec![],
+        };
+        let mut ks = FakeKs::default();
+        inject("HELLO", &mut cb, &mut ks).await.unwrap();
+        assert_eq!(cb.text.as_deref(), Some("HELLO"));
+    }
+}

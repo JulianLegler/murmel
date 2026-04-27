@@ -1,0 +1,13 @@
+node_modules
+.svelte-kit
+build
+.DS_Store
+.env
+.env.*
+*.log
+
+src-tauri/target
+src-tauri/gen
+src-tauri/Cargo.lock
+
+smoke.wav
