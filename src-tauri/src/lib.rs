@@ -316,6 +316,23 @@ pub fn run() {
             // Window is fully transparent above the pill; rely on
             // ignore_cursor_events to keep that area click-through.
             let _ = overlay.set_ignore_cursor_events(true);
+            // Mark the window WS_EX_NOACTIVATE so clicks on the toolbar
+            // pill never steal focus from whatever app the user is typing in.
+            #[cfg(windows)]
+            {
+                if let Ok(hwnd) = overlay.hwnd() {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+                    };
+                    unsafe {
+                        let hwnd = HWND(hwnd.0);
+                        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                        let new = cur | WS_EX_NOACTIVATE.0 as isize;
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+                    }
+                }
+            }
             if let Some(monitor) = overlay.primary_monitor()? {
                 let s = monitor.size();
                 let scale = monitor.scale_factor();
