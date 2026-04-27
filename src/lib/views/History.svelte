@@ -75,7 +75,18 @@
         e.refine_cost_usd != null ? formatCost(e.refine_cost_usd) : "?";
       parts.push(`Refine ${e.refine_model}${tokens} → ${cost}`);
     }
+    if (e.bytes_sent > 0 || e.bytes_received > 0) {
+      parts.push(
+        `Network: ${formatBytes(e.bytes_sent)} sent / ${formatBytes(e.bytes_received)} received`
+      );
+    }
     return parts.join("\n");
+  }
+
+  function formatBytes(b: number): string {
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / 1024 / 1024).toFixed(2)} MB`;
   }
 </script>
 
@@ -103,6 +114,11 @@
           {#if e.preset_name}<span class="preset">{e.preset_name}</span>{/if}
           {#if e.audio_seconds > 0}
             <span class="duration">{formatDuration(e.audio_seconds)}</span>
+          {/if}
+          {#if e.bytes_sent > 0}
+            <span class="bytes" title="Bytes sent / received">
+              ↑{formatBytes(e.bytes_sent)} ↓{formatBytes(e.bytes_received)}
+            </span>
           {/if}
           <span class="cost" title={tooltipFor(e)}>{formatCost(entryTotal(e))}</span>
         </div>
@@ -168,6 +184,11 @@
   }
   .duration {
     color: #666;
+  }
+  .bytes {
+    color: #666;
+    font-variant-numeric: tabular-nums;
+    cursor: help;
   }
   .cost {
     margin-left: auto;

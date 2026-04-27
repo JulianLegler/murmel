@@ -50,6 +50,8 @@ export type HistoryEntry = {
   refine_input_tokens: number | null;
   refine_output_tokens: number | null;
   refine_cost_usd: number | null;
+  bytes_sent: number;
+  bytes_received: number;
 };
 
 export const api = {

@@ -1,5 +1,5 @@
 use crate::{
-    audio::{duration_ms, encode_wav, LevelEvent, Recorder},
+    audio::{duration_ms, encode_wav, to_16k_mono, LevelEvent, Recorder},
     history::{CostInfo, HistoryStore},
     hotkey::HotkeyEvent,
     inject, pricing,
@@ -41,6 +41,8 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
 struct LiveCtx {
     session: RealtimeSession,
     transcript: Arc<std::sync::Mutex<String>>,
+    bytes_sent: Arc<std::sync::atomic::AtomicU64>,
+    bytes_received: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct ActiveRecording {
@@ -175,28 +177,40 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 let channels = rec.channels();
                 tracing::info!(sample_rate, channels, "live recording started");
 
+                let bytes_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let bytes_received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
                 // Drain raw audio chunks → resample → send to session.
                 let session_for_audio = session.clone();
+                let bytes_sent_for_audio = bytes_sent.clone();
                 tokio::task::spawn_local(async move {
-                    let mut bytes_sent: u64 = 0;
+                    use std::sync::atomic::Ordering;
                     let mut last_log = Instant::now();
                     while let Some(chunk) = chunk_rx.recv().await {
                         let pcm = realtime::resample_to_24k_pcm16(&chunk, sample_rate, channels);
                         if !pcm.is_empty() {
-                            bytes_sent += pcm.len() as u64;
+                            bytes_sent_for_audio
+                                .fetch_add(pcm.len() as u64, Ordering::Release);
                             session_for_audio.send_audio(pcm);
                             if last_log.elapsed() >= Duration::from_secs(2) {
-                                tracing::info!(bytes_sent, "live: audio progress");
+                                tracing::info!(
+                                    bytes_sent = bytes_sent_for_audio.load(Ordering::Acquire),
+                                    "live: audio progress"
+                                );
                                 last_log = Instant::now();
                             }
                         }
                     }
-                    tracing::info!(bytes_sent, "live: audio drain finished");
+                    tracing::info!(
+                        bytes_sent = bytes_sent_for_audio.load(Ordering::Acquire),
+                        "live: audio drain finished"
+                    );
                 });
 
                 // Drain server events → type deltas + accumulate transcript.
                 let transcript = Arc::new(std::sync::Mutex::new(String::new()));
                 let transcript_for_events = transcript.clone();
+                let bytes_received_for_events = bytes_received.clone();
                 let on_event_for_events = self.on_event.clone();
                 tokio::task::spawn_local(async move {
                     let mut ks = match inject::EnigoKeystroke::new() {
@@ -212,6 +226,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     while let Some(ev) = events.recv().await {
                         match ev {
                             RealtimeEvent::Delta(s) => {
+                                use std::sync::atomic::Ordering;
+                                bytes_received_for_events
+                                    .fetch_add(s.len() as u64, Ordering::Release);
                                 if let Err(e) = ks.type_text(&s) {
                                     tracing::warn!(error = %e, "live type_text failed");
                                 }
@@ -245,6 +262,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     live: Some(LiveCtx {
                         session,
                         transcript,
+                        bytes_sent,
+                        bytes_received,
                     }),
                 })
             }
@@ -278,6 +297,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             let typed = live.transcript.lock().map(|t| t.clone()).unwrap_or_default();
             let audio_seconds = samples.len() as f32
                 / (sample_rate.max(1) as f32 * channels.max(1) as f32);
+            use std::sync::atomic::Ordering;
             let stt_model = "gpt-4o-mini-transcribe";
             let cost = CostInfo {
                 audio_seconds,
@@ -291,6 +311,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 refine_input_tokens: None,
                 refine_output_tokens: None,
                 refine_cost_usd: None,
+                bytes_sent: live.bytes_sent.load(Ordering::Acquire),
+                bytes_received: live.bytes_received.load(Ordering::Acquire),
             };
             self.history.append(typed.clone(), typed.clone(), None, cost);
             tracing::info!(text_len = typed.len(), "live: done");
@@ -321,7 +343,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
     async fn process(self: Arc<Self>, samples: Vec<i16>, sample_rate: u32, channels: u16) {
         tracing::info!(samples = samples.len(), "process: starting");
         (self.on_event)(PipelineEvent::Transcribing);
-        let wav = match encode_wav(&samples, sample_rate, channels) {
+        // Always downsample to 16 kHz mono before upload — Whisper internally
+        // resamples to that rate anyway, so this is lossless w.r.t. accuracy
+        // but keeps a 5-minute capture comfortably under OpenAI's 25 MB limit.
+        let mono = to_16k_mono(&samples, sample_rate, channels);
+        let wav = match encode_wav(&mono, 16_000, 1) {
             Ok(b) => b,
             Err(e) => {
                 (self.on_event)(PipelineEvent::Error {
@@ -330,8 +356,31 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 return;
             }
         };
+        const WHISPER_MAX_BYTES: usize = 25 * 1024 * 1024;
+        if wav.len() > WHISPER_MAX_BYTES {
+            tracing::warn!(bytes = wav.len(), "process: wav still over 25 MB after downsample");
+            (self.on_event)(PipelineEvent::Error {
+                message: format!(
+                    "Audio too large for Whisper API ({} MB > 25 MB)",
+                    wav.len() / 1024 / 1024
+                ),
+            });
+            // Still cache it in case the user wants to retry manually.
+            if let Some(dir) = dirs::data_dir().map(|d| d.join("whisper").join("failed")) {
+                let _ = std::fs::create_dir_all(&dir);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let path = dir.join(format!("oversize-{ts}.wav"));
+                let _ = std::fs::write(&path, &wav);
+                tracing::info!(?path, "oversize wav cached");
+            }
+            return;
+        }
         let wav_for_cache = wav.clone();
-        tracing::info!(bytes = wav.len(), "process: posting to whisper");
+        let wav_bytes = wav.len() as u64;
+        tracing::info!(bytes = wav_bytes, "process: posting to whisper");
         let raw = match self.stt.transcribe(wav).await {
             Ok(t) => {
                 tracing::info!(text_len = t.len(), "process: whisper ok");
@@ -390,6 +439,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_input_tokens: None,
             refine_output_tokens: None,
             refine_cost_usd: None,
+            bytes_sent: wav_bytes,
+            bytes_received: raw.len() as u64,
         };
         cost.stt_cost_usd =
             pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds, &raw);
@@ -431,6 +482,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                     had_first = true;
                                     tracing::info!("process: streaming first chunk");
                                 }
+                                cost.bytes_received += content.len() as u64;
                                 if let Err(e) = ks.type_text(&content) {
                                     tracing::warn!(error = %e, "type_text failed mid-stream");
                                     break;
@@ -495,6 +547,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 match self.refine.refine(&p, &raw).await {
                     Ok(r) => {
                         cost.refine_model = Some(r.model.clone());
+                        cost.bytes_received += r.text.len() as u64;
                         if let Some(u) = r.usage {
                             cost.refine_input_tokens = Some(u.prompt_tokens);
                             cost.refine_output_tokens = Some(u.completion_tokens);

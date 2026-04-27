@@ -41,6 +41,36 @@ pub fn duration_ms(samples: &[i16], sample_rate: u32, channels: u16) -> u32 {
     ((frames * 1000) / sample_rate.max(1) as u64) as u32
 }
 
+/// Downsample interleaved PCM16 to 16 kHz mono. Whisper internally resamples
+/// to 16 kHz anyway, so this is lossless w.r.t. transcription quality and
+/// keeps every 5-minute capture comfortably under the 25 MB upload cap.
+pub fn to_16k_mono(samples: &[i16], src_rate: u32, channels: u16) -> Vec<i16> {
+    if src_rate == 16_000 && channels == 1 {
+        return samples.to_vec();
+    }
+    let frames: Vec<f32> = if channels <= 1 {
+        samples.iter().map(|&s| s as f32).collect()
+    } else {
+        let ch = channels as usize;
+        samples
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().map(|&s| s as f32).sum::<f32>() / ch as f32)
+            .collect()
+    };
+    let ratio = src_rate as f32 / 16_000.0;
+    let out_len = (frames.len() as f32 / ratio) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = i as f32 * ratio;
+        let i0 = src_pos.floor() as usize;
+        let i1 = (i0 + 1).min(frames.len().saturating_sub(1));
+        let frac = src_pos - i0 as f32;
+        let v = frames[i0] * (1.0 - frac) + frames[i1] * frac;
+        out.push(v.clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+    }
+    out
+}
+
 #[allow(dead_code)]
 pub enum LevelEvent {
     Rms(f32),
