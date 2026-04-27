@@ -18,19 +18,32 @@ impl KeyringStore {
 
 impl SecretStore for KeyringStore {
     fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
-        match keyring::Entry::new(&self.service, key)?.get_password() {
+        let entry = keyring::Entry::new(&self.service, key)?;
+        let result = match entry.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.into()),
+        };
+        match &result {
+            Ok(Some(v)) => tracing::info!(key, len = v.len(), "keyring get: hit"),
+            Ok(None) => tracing::info!(key, "keyring get: miss"),
+            Err(e) => tracing::warn!(key, error = %e, "keyring get: error"),
         }
+        result
     }
     fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        keyring::Entry::new(&self.service, key)?.set_password(value)?;
+        let entry = keyring::Entry::new(&self.service, key)?;
+        entry.set_password(value)?;
+        tracing::info!(key, len = value.len(), "keyring set: ok");
         Ok(())
     }
     fn delete(&self, key: &str) -> anyhow::Result<()> {
-        match keyring::Entry::new(&self.service, key)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        let entry = keyring::Entry::new(&self.service, key)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {
+                tracing::info!(key, "keyring delete: ok");
+                Ok(())
+            }
             Err(e) => Err(e.into()),
         }
     }
