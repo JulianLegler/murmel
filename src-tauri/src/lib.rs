@@ -162,11 +162,23 @@ fn place_overlay(app: &tauri::AppHandle, inner_height: f64) {
     let h = inner_height * scale;
     let x = m_pos.x as f64 + (m_size.width as f64 - w) / 2.0;
     let y = m_pos.y as f64 + m_size.height as f64 - h - OVERLAY_BOTTOM_GAP * scale;
+
+    // set_size and set_position are two separate Win32 calls; between them
+    // the window has the new size at the old position which makes the pill
+    // visibly jump for one frame. We can't avoid the gap, but we can hide
+    // the window across it.
+    let was_visible = overlay.is_visible().unwrap_or(true);
+    if was_visible {
+        let _ = overlay.hide();
+    }
     if let Err(e) = overlay.set_size(tauri::LogicalSize::new(OVERLAY_W, inner_height)) {
         tracing::warn!(error = %e, "overlay set_size failed");
     }
     if let Err(e) = overlay.set_position(tauri::PhysicalPosition::new(x, y)) {
         tracing::warn!(error = %e, "overlay set_position failed");
+    }
+    if was_visible {
+        let _ = overlay.show();
     }
 }
 
