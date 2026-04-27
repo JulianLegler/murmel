@@ -13,7 +13,7 @@ use crate::hotkey::HotkeyService;
 use crate::pipeline::{Pipeline, PipelineEvent};
 use crate::refine::{Refine, RefineConfig};
 use crate::secrets::{KeyringStore, SecretStore, KEY_OPENAI, KEY_OPENROUTER};
-use crate::settings::Settings;
+use crate::settings::{HotkeyBinding, Settings};
 use crate::stt::{Stt, SttConfig};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -233,6 +233,23 @@ pub fn run() {
                     let _ = app_handle.emit("pipeline", &ev);
                 },
             ));
+
+            // Esc-to-cancel: a second global hotkey toggles the pipeline cancel flag.
+            let cancel_handle = pipeline.cancel_handle();
+            let (esc_tx, mut esc_rx) = mpsc::unbounded_channel();
+            let esc_binding = HotkeyBinding {
+                modifiers: vec![],
+                key: "Escape".into(),
+            };
+            let esc_service = HotkeyService::start(&esc_binding, esc_tx).ok();
+            std::mem::forget(esc_service);
+            std::thread::spawn(move || {
+                while let Some(ev) = esc_rx.blocking_recv() {
+                    if matches!(ev, crate::hotkey::HotkeyEvent::Pressed) {
+                        cancel_handle.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            });
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()

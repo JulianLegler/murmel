@@ -7,8 +7,12 @@ use crate::{
     settings::Settings,
     stt::{Stt, SttError},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
+
+const MAX_RECORDING_SECS: u64 = 300;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -25,6 +29,7 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
     refine: Arc<Refine>,
     settings: Arc<Mutex<Settings>>,
     on_event: Arc<E>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
@@ -39,41 +44,74 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine,
             settings,
             on_event: Arc::new(on_event),
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
     pub async fn run_loop(self: Arc<Self>, mut hk_rx: mpsc::UnboundedReceiver<HotkeyEvent>) {
-        let mut current: Option<(Recorder, mpsc::UnboundedReceiver<LevelEvent>)> = None;
-        while let Some(ev) = hk_rx.recv().await {
-            match ev {
-                HotkeyEvent::Pressed => {
-                    if current.is_some() {
-                        continue;
-                    }
-                    let (lvl_tx, lvl_rx) = mpsc::unbounded_channel();
-                    let device = self.settings.lock().await.audio_device.clone();
-                    match Recorder::start(device.as_deref(), lvl_tx) {
-                        Ok(r) => {
-                            (self.on_event)(PipelineEvent::Recording { level: 0.0 });
-                            current = Some((r, lvl_rx));
+        let mut current: Option<(Recorder, mpsc::UnboundedReceiver<LevelEvent>, Instant)> = None;
+        loop {
+            let timeout = tokio::time::sleep(Duration::from_secs(1));
+            tokio::pin!(timeout);
+            tokio::select! {
+                maybe_ev = hk_rx.recv() => {
+                    let Some(ev) = maybe_ev else { break; };
+                    match ev {
+                        HotkeyEvent::Pressed => {
+                            if current.is_some() { continue; }
+                            let (lvl_tx, lvl_rx) = mpsc::unbounded_channel();
+                            let device = self.settings.lock().await.audio_device.clone();
+                            match Recorder::start(device.as_deref(), lvl_tx) {
+                                Ok(r) => {
+                                    (self.on_event)(PipelineEvent::Recording { level: 0.0 });
+                                    current = Some((r, lvl_rx, Instant::now()));
+                                }
+                                Err(e) => (self.on_event)(PipelineEvent::Error {
+                                    message: format!("microphone: {e}"),
+                                }),
+                            }
                         }
-                        Err(e) => (self.on_event)(PipelineEvent::Error {
-                            message: format!("microphone: {e}"),
-                        }),
+                        HotkeyEvent::Released => {
+                            if let Some((rec, _lvl_rx, _started)) = current.take() {
+                                let samples = rec.stop();
+                                if duration_ms(&samples) < 300 {
+                                    (self.on_event)(PipelineEvent::Done);
+                                    continue;
+                                }
+                                let me = self.clone();
+                                tokio::task::spawn_local(async move { me.process(samples).await });
+                            }
+                        }
                     }
                 }
-                HotkeyEvent::Released => {
-                    if let Some((rec, _lvl_rx)) = current.take() {
-                        let samples = rec.stop();
-                        if duration_ms(&samples) < 300 {
-                            (self.on_event)(PipelineEvent::Done);
-                            continue;
+                _ = &mut timeout => {
+                    if let Some((_, _, started)) = &current {
+                        if started.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS) {
+                            if let Some((rec, _lvl_rx, _)) = current.take() {
+                                (self.on_event)(PipelineEvent::Error {
+                                    message: "Max duration reached".into(),
+                                });
+                                let samples = rec.stop();
+                                let me = self.clone();
+                                tokio::task::spawn_local(async move { me.process(samples).await });
+                            }
                         }
-                        let me = self.clone();
-                        tokio::task::spawn_local(async move { me.process(samples).await });
                     }
                 }
             }
+        }
+    }
+
+    fn check_cancel(&self) -> bool {
+        if self.cancel.swap(false, Ordering::AcqRel) {
+            (self.on_event)(PipelineEvent::Done);
+            true
+        } else {
+            false
         }
     }
 
@@ -88,6 +126,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 return;
             }
         };
+        let wav_for_cache = wav.clone();
         let raw = match self.stt.transcribe(wav).await {
             Ok(t) => t,
             Err(SttError::Auth) => {
@@ -97,12 +136,26 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 return;
             }
             Err(e) => {
+                if let Some(dir) = dirs::data_dir().map(|d| d.join("whisper").join("failed")) {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let path = dir.join(format!("{ts}.wav"));
+                    if let Err(e) = std::fs::write(&path, &wav_for_cache) {
+                        tracing::warn!(error = %e, "failed-audio cache write failed");
+                    } else {
+                        tracing::info!(?path, "failed-audio cached");
+                    }
+                }
                 (self.on_event)(PipelineEvent::Error {
                     message: format!("transcription failed: {e}"),
                 });
                 return;
             }
         };
+        if self.check_cancel() { return; }
         let preset_opt: Option<Preset> = {
             let s = self.settings.lock().await;
             s.presets.active().cloned()
@@ -126,6 +179,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
             _ => raw,
         };
+        if self.check_cancel() { return; }
         let mut cb = match inject::ArboardClipboard::new() {
             Ok(c) => c,
             Err(e) => {
