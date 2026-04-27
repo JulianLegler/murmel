@@ -39,6 +39,107 @@ pub fn duration_ms(samples: &[i16]) -> u32 {
     ((samples.len() as u64 * 1000) / SAMPLE_RATE as u64) as u32
 }
 
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+pub enum LevelEvent {
+    Rms(f32),
+}
+
+pub struct Recorder {
+    _stream: cpal::Stream,
+    samples: Arc<Mutex<Vec<i16>>>,
+}
+
+impl Recorder {
+    pub fn list_input_devices() -> Vec<String> {
+        let host = cpal::default_host();
+        host.input_devices()
+            .map(|it| it.filter_map(|d| d.name().ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn start(
+        device_name: Option<&str>,
+        level_tx: mpsc::UnboundedSender<LevelEvent>,
+    ) -> anyhow::Result<Self> {
+        let host = cpal::default_host();
+        let device = match device_name {
+            Some(name) => host
+                .input_devices()?
+                .find(|d| d.name().map(|n| n == name).unwrap_or(false))
+                .ok_or_else(|| anyhow::anyhow!("input device not found: {name}"))?,
+            None => host
+                .default_input_device()
+                .ok_or_else(|| anyhow::anyhow!("no default input device"))?,
+        };
+        let supported = device.default_input_config()?;
+        let config: cpal::StreamConfig = cpal::StreamConfig {
+            channels: 1,
+            sample_rate: cpal::SampleRate(SAMPLE_RATE),
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(
+            SAMPLE_RATE as usize * 30,
+        )));
+        let samples_w = samples.clone();
+        let err_fn = |e| tracing::error!(error = ?e, "cpal stream error");
+
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    let mut chunk: Vec<i16> = Vec::with_capacity(data.len());
+                    for &v in data {
+                        let clamped = v.clamp(-1.0, 1.0);
+                        chunk.push((clamped * i16::MAX as f32) as i16);
+                    }
+                    let r = rms(&chunk);
+                    let _ = level_tx.send(LevelEvent::Rms(r));
+                    samples_w.lock().unwrap().extend_from_slice(&chunk);
+                },
+                err_fn,
+                None,
+            )?,
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    let r = rms(data);
+                    let _ = level_tx.send(LevelEvent::Rms(r));
+                    samples_w.lock().unwrap().extend_from_slice(data);
+                },
+                err_fn,
+                None,
+            )?,
+            cpal::SampleFormat::U16 => device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    let chunk: Vec<i16> = data.iter().map(|&u| (u as i32 - 32768) as i16).collect();
+                    let r = rms(&chunk);
+                    let _ = level_tx.send(LevelEvent::Rms(r));
+                    samples_w.lock().unwrap().extend_from_slice(&chunk);
+                },
+                err_fn,
+                None,
+            )?,
+            other => return Err(anyhow::anyhow!("unsupported sample format: {:?}", other)),
+        };
+        stream.play()?;
+        Ok(Self {
+            _stream: stream,
+            samples,
+        })
+    }
+
+    pub fn stop(self) -> Vec<i16> {
+        drop(self._stream);
+        Arc::try_unwrap(self.samples)
+            .map(|m| m.into_inner().unwrap())
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
