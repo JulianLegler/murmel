@@ -5,6 +5,7 @@ mod secrets;
 mod stt;
 mod refine;
 mod audio;
+mod inject;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
