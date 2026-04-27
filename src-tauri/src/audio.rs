@@ -41,6 +41,72 @@ pub fn duration_ms(samples: &[i16], sample_rate: u32, channels: u16) -> u32 {
     ((frames * 1000) / sample_rate.max(1) as u64) as u32
 }
 
+/// Find the lowest-energy 200 ms window in `samples[search_start..search_end]`
+/// and return its center. Used to pick chunk boundaries that fall between
+/// words instead of mid-syllable. `samples` is mono.
+pub fn find_silence_split(
+    samples: &[i16],
+    sample_rate: u32,
+    search_start: usize,
+    search_end: usize,
+) -> usize {
+    let window = (sample_rate / 5) as usize; // 200 ms
+    let start = search_start.min(samples.len());
+    let end = search_end.min(samples.len()).max(start);
+    if end <= start || end - start < window {
+        return (start + end) / 2;
+    }
+    let step = (window / 4).max(1);
+    let mut best_pos = start;
+    let mut best_energy = u64::MAX;
+    let mut pos = start;
+    while pos + window <= end {
+        let energy: u64 = samples[pos..pos + window]
+            .iter()
+            .map(|&s| (s as i64 * s as i64) as u64)
+            .sum();
+        if energy < best_energy {
+            best_energy = energy;
+            best_pos = pos;
+        }
+        pos += step;
+    }
+    best_pos + window / 2
+}
+
+/// Split a long mono PCM16 buffer into ~`target_seconds`-long chunks, biased
+/// toward silence boundaries within ±`flex_seconds` of each target so words
+/// don't get cut. Returns one chunk if the input is already short enough.
+pub fn split_for_upload(
+    samples: &[i16],
+    sample_rate: u32,
+    target_seconds: u32,
+    flex_seconds: u32,
+) -> Vec<Vec<i16>> {
+    let target = (sample_rate as usize) * target_seconds as usize;
+    if samples.len() <= target {
+        return vec![samples.to_vec()];
+    }
+    let flex = (sample_rate as usize) * flex_seconds as usize;
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < samples.len() {
+        let nominal_end = start + target;
+        if nominal_end >= samples.len() {
+            out.push(samples[start..].to_vec());
+            break;
+        }
+        let search_start = nominal_end.saturating_sub(flex);
+        let search_end = (nominal_end + flex).min(samples.len());
+        let split_at = find_silence_split(samples, sample_rate, search_start, search_end);
+        let split_at = split_at.max(start + sample_rate as usize); // never tiny chunk
+        let split_at = split_at.min(samples.len());
+        out.push(samples[start..split_at].to_vec());
+        start = split_at;
+    }
+    out
+}
+
 /// Downsample interleaved PCM16 to 16 kHz mono. Whisper internally resamples
 /// to 16 kHz anyway, so this is lossless w.r.t. transcription quality and
 /// keeps every 5-minute capture comfortably under the 25 MB upload cap.
@@ -246,5 +312,35 @@ mod tests {
         assert_eq!(duration_ms(&vec![0i16; 8000], 16_000, 1), 500);
         // 8000 samples at 16kHz stereo (= 4000 frames) = 250ms
         assert_eq!(duration_ms(&vec![0i16; 8000], 16_000, 2), 250);
+    }
+
+    #[test]
+    fn split_under_target_returns_one_chunk() {
+        let s = vec![1i16; 16_000 * 30]; // 30 s
+        let chunks = split_for_upload(&s, 16_000, 60, 5);
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn split_long_buffer_into_multiple_chunks() {
+        let s = vec![1i16; 16_000 * 60 * 3]; // 3 minutes
+        let chunks = split_for_upload(&s, 16_000, 60, 5);
+        assert!(chunks.len() >= 3);
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(total, s.len());
+    }
+
+    #[test]
+    fn split_picks_silence_window_when_present() {
+        // 60 seconds of constant tone, then 1 second of silence around the 60s mark, then more tone
+        let mut s: Vec<i16> = (0..16_000 * 65)
+            .map(|i| if (50 * 16_000..51 * 16_000).contains(&i) { 0 } else { 1000 })
+            .collect();
+        // Force the buffer to be long enough to require a split
+        s.extend(vec![1000i16; 16_000 * 60]);
+        let chunks = split_for_upload(&s, 16_000, 60, 15);
+        // The first chunk should end inside the silent window (around 50 s)
+        assert!(chunks[0].len() < 60 * 16_000);
+        assert!(chunks[0].len() > 45 * 16_000);
     }
 }

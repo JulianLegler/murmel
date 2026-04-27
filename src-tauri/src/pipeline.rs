@@ -1,5 +1,5 @@
 use crate::{
-    audio::{duration_ms, encode_wav, to_16k_mono, LevelEvent, Recorder},
+    audio::{duration_ms, encode_wav, split_for_upload, to_16k_mono, LevelEvent, Recorder},
     history::{CostInfo, HistoryStore},
     hotkey::HotkeyEvent,
     inject, pricing,
@@ -15,7 +15,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 
-const MAX_RECORDING_SECS: u64 = 300;
+const MAX_RECORDING_SECS: u64 = 60 * 60; // 60 minutes
+/// Target chunk length when splitting a long recording for Whisper upload.
+/// 16 kHz mono ⇒ 1.92 MB/min, so 10 min ≈ 19 MB — safely under 25 MB.
+const UPLOAD_CHUNK_SECS: u32 = 10 * 60;
+const UPLOAD_CHUNK_FLEX_SECS: u32 = 30;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -344,83 +348,112 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         tracing::info!(samples = samples.len(), "process: starting");
         (self.on_event)(PipelineEvent::Transcribing);
         // Always downsample to 16 kHz mono before upload — Whisper internally
-        // resamples to that rate anyway, so this is lossless w.r.t. accuracy
-        // but keeps a 5-minute capture comfortably under OpenAI's 25 MB limit.
+        // resamples there anyway, so it's lossless for accuracy and keeps the
+        // file size predictable (1.92 MB/min).
         let mono = to_16k_mono(&samples, sample_rate, channels);
-        let wav = match encode_wav(&mono, 16_000, 1) {
-            Ok(b) => b,
-            Err(e) => {
-                (self.on_event)(PipelineEvent::Error {
-                    message: format!("encode: {e}"),
-                });
-                return;
-            }
-        };
-        const WHISPER_MAX_BYTES: usize = 25 * 1024 * 1024;
-        if wav.len() > WHISPER_MAX_BYTES {
-            tracing::warn!(bytes = wav.len(), "process: wav still over 25 MB after downsample");
-            (self.on_event)(PipelineEvent::Error {
-                message: format!(
-                    "Audio too large for Whisper API ({} MB > 25 MB)",
-                    wav.len() / 1024 / 1024
-                ),
-            });
-            // Still cache it in case the user wants to retry manually.
-            if let Some(dir) = dirs::data_dir().map(|d| d.join("whisper").join("failed")) {
-                let _ = std::fs::create_dir_all(&dir);
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let path = dir.join(format!("oversize-{ts}.wav"));
-                let _ = std::fs::write(&path, &wav);
-                tracing::info!(?path, "oversize wav cached");
-            }
-            return;
+        let chunks = split_for_upload(&mono, 16_000, UPLOAD_CHUNK_SECS, UPLOAD_CHUNK_FLEX_SECS);
+        if chunks.len() > 1 {
+            tracing::info!(
+                chunks = chunks.len(),
+                total_seconds = mono.len() as f32 / 16_000.0,
+                "process: long recording, splitting into chunks"
+            );
         }
-        let wav_for_cache = wav.clone();
-        let wav_bytes = wav.len() as u64;
-        tracing::info!(bytes = wav_bytes, "process: posting to whisper");
-        let raw = match self.stt.transcribe(wav).await {
-            Ok(t) => {
-                tracing::info!(text_len = t.len(), "process: whisper ok");
-                t
-            }
-            Err(SttError::Auth) => {
-                tracing::warn!("process: whisper rejected key (401)");
-                (self.on_event)(PipelineEvent::Error {
-                    message: "Invalid OpenAI API key".into(),
-                });
+
+        let mut combined = String::new();
+        let mut total_bytes_sent: u64 = 0;
+        let mut total_bytes_received: u64 = 0;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if self.check_cancel() {
                 return;
             }
-            Err(SttError::MissingKey) => {
-                tracing::warn!("process: no openai key set");
+            let wav = match encode_wav(chunk, 16_000, 1) {
+                Ok(b) => b,
+                Err(e) => {
+                    (self.on_event)(PipelineEvent::Error {
+                        message: format!("encode chunk {idx}: {e}"),
+                    });
+                    return;
+                }
+            };
+            const WHISPER_MAX_BYTES: usize = 25 * 1024 * 1024;
+            if wav.len() > WHISPER_MAX_BYTES {
+                tracing::warn!(bytes = wav.len(), idx, "chunk over 25 MB");
                 (self.on_event)(PipelineEvent::Error {
-                    message: "Set your OpenAI API key in Settings".into(),
+                    message: format!(
+                        "Chunk {} too large ({} MB > 25 MB)",
+                        idx + 1,
+                        wav.len() / 1024 / 1024
+                    ),
                 });
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "process: whisper failed");
                 if let Some(dir) = dirs::data_dir().map(|d| d.join("whisper").join("failed")) {
                     let _ = std::fs::create_dir_all(&dir);
                     let ts = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    let path = dir.join(format!("{ts}.wav"));
-                    if let Err(e) = std::fs::write(&path, &wav_for_cache) {
-                        tracing::warn!(error = %e, "failed-audio cache write failed");
-                    } else {
-                        tracing::info!(?path, "failed-audio cached");
-                    }
+                    let path = dir.join(format!("oversize-{ts}-{idx}.wav"));
+                    let _ = std::fs::write(&path, &wav);
                 }
-                (self.on_event)(PipelineEvent::Error {
-                    message: format!("transcription failed: {e}"),
-                });
                 return;
             }
-        };
+            let wav_for_cache = wav.clone();
+            total_bytes_sent += wav.len() as u64;
+            tracing::info!(
+                idx,
+                of = chunks.len(),
+                bytes = wav.len(),
+                "process: posting chunk to whisper"
+            );
+            let text = match self.stt.transcribe(wav).await {
+                Ok(t) => {
+                    tracing::info!(idx, text_len = t.len(), "process: chunk ok");
+                    total_bytes_received += t.len() as u64;
+                    t
+                }
+                Err(SttError::Auth) => {
+                    tracing::warn!("process: whisper rejected key (401)");
+                    (self.on_event)(PipelineEvent::Error {
+                        message: "Invalid OpenAI API key".into(),
+                    });
+                    return;
+                }
+                Err(SttError::MissingKey) => {
+                    tracing::warn!("process: no openai key set");
+                    (self.on_event)(PipelineEvent::Error {
+                        message: "Set your OpenAI API key in Settings".into(),
+                    });
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(idx, error = %e, "process: whisper chunk failed");
+                    if let Some(dir) = dirs::data_dir().map(|d| d.join("whisper").join("failed"))
+                    {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let path = dir.join(format!("{ts}-chunk{idx}.wav"));
+                        if let Err(e) = std::fs::write(&path, &wav_for_cache) {
+                            tracing::warn!(error = %e, "failed-audio cache write failed");
+                        } else {
+                            tracing::info!(?path, "failed-audio cached");
+                        }
+                    }
+                    (self.on_event)(PipelineEvent::Error {
+                        message: format!("transcription failed (chunk {}): {e}", idx + 1),
+                    });
+                    return;
+                }
+            };
+            if !combined.is_empty() && !text.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(text.trim());
+        }
+        let raw = combined;
+        let wav_bytes = total_bytes_sent;
         if self.check_cancel() {
             return;
         }
@@ -440,7 +473,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_output_tokens: None,
             refine_cost_usd: None,
             bytes_sent: wav_bytes,
-            bytes_received: raw.len() as u64,
+            bytes_received: total_bytes_received,
         };
         cost.stt_cost_usd =
             pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds, &raw);
