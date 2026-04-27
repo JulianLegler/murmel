@@ -71,11 +71,13 @@ async fn list_audio_devices() -> Result<Vec<String>, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = logging::init(false);
+    tracing::info!("whisper starting");
     let cfg_path = Settings::config_path().expect("config path");
     let settings = Settings::load(&cfg_path).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "settings load failed, using defaults");
         Settings::default()
     });
+    tracing::info!(hotkey = ?settings.hotkey, "loaded settings");
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringStore::new());
     let openai = secrets.get(KEY_OPENAI).ok().flatten().unwrap_or_default();
     let openrouter = secrets
@@ -217,7 +219,10 @@ pub fn run() {
 
             let (hk_tx, hk_rx) = mpsc::unbounded_channel();
             let hk_service = match HotkeyService::start(&initial_hotkey, hk_tx) {
-                Ok(s) => Some(s),
+                Ok(s) => {
+                    tracing::info!(hotkey = ?initial_hotkey, "hotkey registered");
+                    Some(s)
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "hotkey registration failed; continuing without push-to-talk");
                     None

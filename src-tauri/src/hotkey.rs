@@ -31,6 +31,7 @@ impl HotkeyService {
             let receiver = GlobalHotKeyEvent::receiver();
             for ev in receiver.iter() {
                 if ev.id == id {
+                    tracing::info!(state = ?ev.state, "hotkey event");
                     let mapped = match ev.state {
                         HotKeyState::Pressed => HotkeyEvent::Pressed,
                         HotKeyState::Released => HotkeyEvent::Released,
