@@ -9,13 +9,14 @@
     | { kind: "done" }
     | { kind: "error"; message: string };
 
-  let status = $state("");
+  let status = $state("Ready");
   let level = $state(0);
-  let visible = $state(false);
+  let visible = $state(true);
   let hideTimeout: ReturnType<typeof setTimeout> | null = null;
   let unlisten: (() => void) | null = null;
 
   function show(s: string, autohideMs: number | null = null) {
+    console.log("[overlay] show", s);
     status = s;
     visible = true;
     if (hideTimeout) {
@@ -23,12 +24,16 @@
       hideTimeout = null;
     }
     if (autohideMs !== null) {
-      hideTimeout = setTimeout(() => (visible = false), autohideMs);
+      hideTimeout = setTimeout(() => {
+        status = "Ready";
+      }, autohideMs);
     }
   }
 
   onMount(async () => {
+    console.log("[overlay] mount, registering pipeline listener");
     unlisten = await listen<Ev>("pipeline", (e) => {
+      console.log("[overlay] pipeline event", e.payload);
       const p = e.payload;
       switch (p.kind) {
         case "recording":
@@ -49,6 +54,7 @@
           break;
       }
     });
+    console.log("[overlay] listener ready");
   });
 
   onDestroy(() => {
