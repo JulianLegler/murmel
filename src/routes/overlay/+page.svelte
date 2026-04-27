@@ -79,20 +79,20 @@
   }
   .pill {
     position: fixed;
-    bottom: 24px;
+    top: 50%;
     left: 50%;
-    transform: translateX(-50%);
-    background: rgba(20, 20, 20, 0.85);
+    transform: translate(-50%, -50%);
+    background: rgba(20, 20, 20, 0.9);
     color: #fff;
-    padding: 10px 18px;
+    padding: 8px 16px;
     border-radius: 999px;
     font-family: -apple-system, system-ui, sans-serif;
-    font-size: 14px;
+    font-size: 13px;
     backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     gap: 10px;
-    transition: opacity 200ms ease;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
   }
   .dot {
     width: 10px;

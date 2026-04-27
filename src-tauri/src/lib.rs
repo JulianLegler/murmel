@@ -143,13 +143,14 @@ pub fn run() {
             .skip_taskbar(true)
             .resizable(false)
             .focused(false)
-            .inner_size(360.0, 90.0)
+            .shadow(false)
+            .inner_size(280.0, 50.0)
             .build()?;
             if let Some(monitor) = overlay.primary_monitor()? {
                 let s = monitor.size();
                 let scale = monitor.scale_factor();
-                let w = 360.0 * scale;
-                let h = 90.0 * scale;
+                let w = 280.0 * scale;
+                let h = 50.0 * scale;
                 let x = (s.width as f64 - w) / 2.0;
                 let y = s.height as f64 - h - 40.0 * scale;
                 let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
