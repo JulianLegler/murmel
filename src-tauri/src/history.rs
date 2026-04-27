@@ -18,6 +18,8 @@ pub struct HistoryEntry {
     #[serde(default)]
     pub stt_cost_usd: f32,
     #[serde(default)]
+    pub stt_model: Option<String>,
+    #[serde(default)]
     pub refine_model: Option<String>,
     #[serde(default)]
     pub refine_input_tokens: Option<u32>,
@@ -31,6 +33,7 @@ pub struct HistoryEntry {
 pub struct CostInfo {
     pub audio_seconds: f32,
     pub stt_cost_usd: f32,
+    pub stt_model: Option<String>,
     pub refine_model: Option<String>,
     pub refine_input_tokens: Option<u32>,
     pub refine_output_tokens: Option<u32>,
@@ -77,6 +80,7 @@ impl HistoryStore {
             preset_name,
             audio_seconds: cost.audio_seconds,
             stt_cost_usd: cost.stt_cost_usd,
+            stt_model: cost.stt_model,
             refine_model: cost.refine_model,
             refine_input_tokens: cost.refine_input_tokens,
             refine_output_tokens: cost.refine_output_tokens,

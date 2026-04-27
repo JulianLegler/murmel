@@ -278,10 +278,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             let typed = live.transcript.lock().map(|t| t.clone()).unwrap_or_default();
             let audio_seconds = samples.len() as f32
                 / (sample_rate.max(1) as f32 * channels.max(1) as f32);
+            let stt_model = "gpt-4o-mini-transcribe";
             let cost = CostInfo {
                 audio_seconds,
-                stt_cost_usd: pricing::whisper_cost_usd(audio_seconds),
-                refine_model: Some("openai/gpt-4o-mini-transcribe".into()),
+                stt_cost_usd: pricing::transcription_cost_usd(stt_model, audio_seconds),
+                stt_model: Some(stt_model.into()),
+                refine_model: None,
                 refine_input_tokens: None,
                 refine_output_tokens: None,
                 refine_cost_usd: None,
@@ -375,15 +377,17 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         };
         let raw_for_history = raw.clone();
         let preset_name = preset_opt.as_ref().map(|p| p.name.clone());
+        let stt_model_name = self.settings.lock().await.stt_model.clone();
         let mut cost = CostInfo {
             audio_seconds: samples.len() as f32 / (sample_rate.max(1) as f32 * channels.max(1) as f32),
             stt_cost_usd: 0.0,
+            stt_model: Some(stt_model_name.clone()),
             refine_model: None,
             refine_input_tokens: None,
             refine_output_tokens: None,
             refine_cost_usd: None,
         };
-        cost.stt_cost_usd = pricing::whisper_cost_usd(cost.audio_seconds);
+        cost.stt_cost_usd = pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds);
 
         let paste_mode = self.settings.lock().await.paste_mode;
         let should_stream = matches!(paste_mode, PasteMode::Streaming)

@@ -22,5 +22,20 @@ pub fn refine_cost_usd(model: &str, prompt_tokens: u32, completion_tokens: u32) 
 /// USD cost for an OpenAI Whisper transcription of `seconds` of audio.
 /// $0.006 per minute as of 2026.
 pub fn whisper_cost_usd(seconds: f32) -> f32 {
-    (seconds / 60.0) * 0.006
+    transcription_cost_usd("whisper-1", seconds)
+}
+
+/// USD cost per minute for OpenAI transcription/realtime models.
+fn transcription_per_minute(model: &str) -> f32 {
+    let stripped = model.strip_prefix("openai/").unwrap_or(model);
+    match stripped {
+        "whisper-1" => 0.006,
+        "gpt-4o-transcribe" => 0.006,
+        "gpt-4o-mini-transcribe" => 0.003,
+        _ => 0.006, // unknown — fall back to Whisper rate
+    }
+}
+
+pub fn transcription_cost_usd(model: &str, seconds: f32) -> f32 {
+    (seconds / 60.0) * transcription_per_minute(model)
 }

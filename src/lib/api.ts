@@ -45,6 +45,7 @@ export type HistoryEntry = {
   preset_name: string | null;
   audio_seconds: number;
   stt_cost_usd: number;
+  stt_model: string | null;
   refine_model: string | null;
   refine_input_tokens: number | null;
   refine_output_tokens: number | null;

@@ -62,8 +62,9 @@
 
   function tooltipFor(e: HistoryEntry): string {
     const parts: string[] = [];
+    const sttLabel = e.stt_model ?? "Whisper";
     parts.push(
-      `Whisper: ${formatDuration(e.audio_seconds)} → ${formatCost(e.stt_cost_usd)}`
+      `${sttLabel}: ${formatDuration(e.audio_seconds)} → ${formatCost(e.stt_cost_usd)}`
     );
     if (e.refine_model) {
       const tokens =
