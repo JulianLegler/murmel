@@ -21,6 +21,7 @@ pub enum PipelineEvent {
     Transcribing,
     Refining,
     Done,
+    Cancelled,
     Error { message: String },
 }
 
@@ -112,7 +113,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         if let Some((rec, _lvl_rx, _)) = current.take() {
                             tracing::info!("recording cancelled by user");
                             let _ = rec.stop();
-                            (self.on_event)(PipelineEvent::Done);
+                            (self.on_event)(PipelineEvent::Cancelled);
                             continue;
                         }
                     }
@@ -140,7 +141,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
 
     fn check_cancel(&self) -> bool {
         if self.cancel.swap(false, Ordering::AcqRel) {
-            (self.on_event)(PipelineEvent::Done);
+            (self.on_event)(PipelineEvent::Cancelled);
             true
         } else {
             false

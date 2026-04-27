@@ -7,6 +7,7 @@
     | { kind: "transcribing" }
     | { kind: "refining" }
     | { kind: "done" }
+    | { kind: "cancelled" }
     | { kind: "error"; message: string };
 
   let status = $state("Ready");
@@ -48,6 +49,9 @@
           break;
         case "done":
           show("Done", 600);
+          break;
+        case "cancelled":
+          show("Cancelled", 1200);
           break;
         case "error":
           show(`⚠ ${p.message}`, 3000);
