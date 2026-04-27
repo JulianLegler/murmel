@@ -281,7 +281,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             let stt_model = "gpt-4o-mini-transcribe";
             let cost = CostInfo {
                 audio_seconds,
-                stt_cost_usd: pricing::transcription_cost_usd(stt_model, audio_seconds),
+                stt_cost_usd: pricing::transcription_cost_usd(
+                    stt_model,
+                    audio_seconds,
+                    &typed,
+                ),
                 stt_model: Some(stt_model.into()),
                 refine_model: None,
                 refine_input_tokens: None,
@@ -387,7 +391,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_output_tokens: None,
             refine_cost_usd: None,
         };
-        cost.stt_cost_usd = pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds);
+        cost.stt_cost_usd =
+            pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds, &raw);
 
         let paste_mode = self.settings.lock().await.paste_mode;
         let should_stream = matches!(paste_mode, PasteMode::Streaming)
