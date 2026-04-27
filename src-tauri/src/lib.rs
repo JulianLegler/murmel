@@ -368,14 +368,29 @@ pub fn run() {
                 }
             };
 
+            let recording_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let pipeline = Arc::new(Pipeline::new(
                 stt.clone(),
                 refine.clone(),
                 settings_arc.clone(),
                 history.clone(),
                 move |ev: PipelineEvent| {
-                    if matches!(ev, PipelineEvent::Recording { .. }) {
-                        reposition_overlay_to_cursor(&app_handle);
+                    use std::sync::atomic::Ordering;
+                    match &ev {
+                        PipelineEvent::Recording { .. } => {
+                            // Only reposition on the false -> true transition;
+                            // the 30 Hz level updates must not move the window.
+                            if !recording_state.swap(true, Ordering::AcqRel) {
+                                reposition_overlay_to_cursor(&app_handle);
+                            }
+                        }
+                        PipelineEvent::Transcribing
+                        | PipelineEvent::Refining
+                        | PipelineEvent::Done
+                        | PipelineEvent::Cancelled
+                        | PipelineEvent::Error { .. } => {
+                            recording_state.store(false, Ordering::Release);
+                        }
                     }
                     let _ = app_handle.emit("pipeline", &ev);
                 },
