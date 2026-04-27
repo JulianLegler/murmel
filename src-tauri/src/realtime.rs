@@ -61,7 +61,7 @@ impl RealtimeSession {
         );
         headers.insert("OpenAI-Beta", "realtime=v1".parse().unwrap());
 
-        let (ws, _resp) = tokio_tungstenite::connect_async(request)
+        let (ws, resp) = tokio_tungstenite::connect_async(request)
             .await
             .map_err(|e| match &e {
                 tokio_tungstenite::tungstenite::Error::Http(r)
@@ -71,21 +71,29 @@ impl RealtimeSession {
                 }
                 other => RealtimeError::Connect(other.to_string()),
             })?;
+        tracing::info!(status = %resp.status(), "realtime: websocket connected");
         let (mut write, mut read) = ws.split();
 
-        // session.update with our preferred config: pcm16 mono 24 kHz, manual VAD.
+        // session.update with our preferred config: pcm16 mono 24 kHz, server VAD
+        // so the server emits deltas live while the user is still speaking.
         let config = serde_json::json!({
             "type": "transcription_session.update",
             "session": {
                 "input_audio_format": "pcm16",
                 "input_audio_transcription": { "model": model },
-                "turn_detection": null
+                "turn_detection": {
+                    "type": "server_vad",
+                    "threshold": 0.5,
+                    "prefix_padding_ms": 300,
+                    "silence_duration_ms": 500
+                }
             }
         });
         write
             .send(Message::Text(config.to_string()))
             .await
             .map_err(|e| RealtimeError::Send(e.to_string()))?;
+        tracing::info!(model = %model, "realtime: session.update sent");
 
         let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<AudioCommand>();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<RealtimeEvent>();
@@ -104,6 +112,7 @@ impl RealtimeSession {
                                         json.get("delta").and_then(|v| v.as_str())
                                     {
                                         if !delta.is_empty() {
+                                            tracing::info!(len = delta.len(), "realtime: delta");
                                             let _ = event_tx_for_reader
                                                 .send(RealtimeEvent::Delta(delta.to_string()));
                                         }
@@ -115,6 +124,7 @@ impl RealtimeSession {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("")
                                         .to_string();
+                                    tracing::info!(len = transcript.len(), "realtime: completed");
                                     let _ = event_tx_for_reader
                                         .send(RealtimeEvent::Completed(transcript));
                                 }
@@ -129,7 +139,7 @@ impl RealtimeSession {
                                     let _ = event_tx_for_reader.send(RealtimeEvent::Error(msg));
                                 }
                                 other => {
-                                    tracing::debug!(kind = %other, "realtime event");
+                                    tracing::info!(kind = %other, "realtime: event");
                                 }
                             }
                         }

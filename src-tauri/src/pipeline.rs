@@ -178,12 +178,20 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 // Drain raw audio chunks → resample → send to session.
                 let session_for_audio = session.clone();
                 tokio::task::spawn_local(async move {
+                    let mut bytes_sent: u64 = 0;
+                    let mut last_log = Instant::now();
                     while let Some(chunk) = chunk_rx.recv().await {
                         let pcm = realtime::resample_to_24k_pcm16(&chunk, sample_rate, channels);
                         if !pcm.is_empty() {
+                            bytes_sent += pcm.len() as u64;
                             session_for_audio.send_audio(pcm);
+                            if last_log.elapsed() >= Duration::from_secs(2) {
+                                tracing::info!(bytes_sent, "live: audio progress");
+                                last_log = Instant::now();
+                            }
                         }
                     }
+                    tracing::info!(bytes_sent, "live: audio drain finished");
                 });
 
                 // Drain server events → type deltas + accumulate transcript.
