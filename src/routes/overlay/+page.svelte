@@ -10,9 +10,22 @@
     | { kind: "cancelled" }
     | { kind: "error"; message: string };
 
+  const BAR_COUNT = 14;
   let status = $state("Ready");
   let level = $state(0);
   let visible = $state(true);
+  let recording = $state(false);
+  let history = $state<number[]>(new Array(BAR_COUNT).fill(0));
+
+  function pushLevel(v: number) {
+    // Light compression so quiet speech shows clearly without clipping shouts.
+    const scaled = Math.min(1, Math.pow(v, 0.6) * 2.2);
+    history = [...history.slice(1), scaled];
+  }
+
+  function resetHistory() {
+    history = new Array(BAR_COUNT).fill(0);
+  }
   let hideTimeout: ReturnType<typeof setTimeout> | null = null;
   let unlisten: (() => void) | null = null;
 
@@ -38,22 +51,35 @@
       const p = e.payload;
       switch (p.kind) {
         case "recording":
-          show("Recording…");
+          if (!recording) {
+            show("Recording…");
+            recording = true;
+            resetHistory();
+          }
           level = p.level;
+          pushLevel(p.level);
           break;
         case "transcribing":
+          recording = false;
+          resetHistory();
           show("Transcribing…");
           break;
         case "refining":
           show("Refining…");
           break;
         case "done":
+          recording = false;
+          resetHistory();
           show("Done", 600);
           break;
         case "cancelled":
+          recording = false;
+          resetHistory();
           show("Cancelled", 1200);
           break;
         case "error":
+          recording = false;
+          resetHistory();
           show(`⚠ ${p.message}`, 3000);
           break;
       }
@@ -67,10 +93,16 @@
 </script>
 
 {#if visible}
-  <div class="pill">
+  <div class="pill" class:recording>
     <div class="dot"></div>
-    <span>{status}</span>
-    <div class="bar"><div class="level" style="width: {Math.min(100, level * 200)}%"></div></div>
+    <span class="status">{status}</span>
+    {#if recording}
+      <div class="wave">
+        {#each history as h, i (i)}
+          <div class="bar" style="height: {Math.max(8, h * 100)}%"></div>
+        {/each}
+      </div>
+    {/if}
   </div>
 {/if}
 
@@ -102,18 +134,32 @@
     width: 10px;
     height: 10px;
     border-radius: 50%;
+    background: #888;
+    transition: background 200ms;
+  }
+  .pill.recording .dot {
     background: #f33;
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.5; }
+  }
+  .status {
+    white-space: nowrap;
+  }
+  .wave {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    width: 80px;
+    height: 22px;
   }
   .bar {
-    width: 60px;
-    height: 4px;
-    background: #333;
+    flex: 1;
+    background: linear-gradient(180deg, #ff7b6b, #f33);
     border-radius: 2px;
-    overflow: hidden;
-  }
-  .level {
-    height: 100%;
-    background: #f55;
-    transition: width 60ms linear;
+    transition: height 80ms ease-out;
+    min-height: 8%;
   }
 </style>

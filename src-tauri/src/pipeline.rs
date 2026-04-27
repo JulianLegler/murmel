@@ -62,7 +62,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
     /// low-level keyboard hook — out of scope for v1.)
     pub async fn run_loop(self: Arc<Self>, mut hk_rx: mpsc::UnboundedReceiver<HotkeyEvent>) {
         const DEBOUNCE: Duration = Duration::from_millis(400);
-        let mut current: Option<(Recorder, mpsc::UnboundedReceiver<LevelEvent>, Instant)> = None;
+        let mut current: Option<(Recorder, Instant)> = None;
         let mut last_toggle = Instant::now() - Duration::from_secs(60);
         loop {
             let timeout = tokio::time::sleep(Duration::from_secs(1));
@@ -75,13 +75,43 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     last_toggle = Instant::now();
 
                     if current.is_none() {
-                        let (lvl_tx, lvl_rx) = mpsc::unbounded_channel();
+                        let (lvl_tx, mut lvl_rx) = mpsc::unbounded_channel();
                         let device = self.settings.lock().await.audio_device.clone();
                         match Recorder::start(device.as_deref(), lvl_tx) {
                             Ok(r) => {
                                 tracing::info!("recording started");
                                 (self.on_event)(PipelineEvent::Recording { level: 0.0 });
-                                current = Some((r, lvl_rx, Instant::now()));
+                                // Drain the level channel and forward to the
+                                // frontend at ~30 Hz, taking the peak RMS in
+                                // each window so quiet samples don't squash
+                                // bursts.
+                                let on_event = self.on_event.clone();
+                                tokio::task::spawn_local(async move {
+                                    let mut peak: f32 = 0.0;
+                                    let mut tick = tokio::time::interval(
+                                        std::time::Duration::from_millis(33),
+                                    );
+                                    tick.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Skip,
+                                    );
+                                    loop {
+                                        tokio::select! {
+                                            ev = lvl_rx.recv() => {
+                                                match ev {
+                                                    Some(LevelEvent::Rms(v)) => {
+                                                        if v > peak { peak = v; }
+                                                    }
+                                                    None => break,
+                                                }
+                                            }
+                                            _ = tick.tick() => {
+                                                (on_event)(PipelineEvent::Recording { level: peak });
+                                                peak = 0.0;
+                                            }
+                                        }
+                                    }
+                                });
+                                current = Some((r, Instant::now()));
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "microphone start failed");
@@ -90,7 +120,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                 });
                             }
                         }
-                    } else if let Some((rec, _lvl_rx, _started)) = current.take() {
+                    } else if let Some((rec, _started)) = current.take() {
                         let sample_rate = rec.sample_rate();
                         let channels = rec.channels();
                         let samples = rec.stop();
@@ -110,16 +140,16 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 _ = &mut timeout => {
                     // Esc-cancel during recording: drop the buffer without sending.
                     if current.is_some() && self.cancel.swap(false, Ordering::AcqRel) {
-                        if let Some((rec, _lvl_rx, _)) = current.take() {
+                        if let Some((rec, _)) = current.take() {
                             tracing::info!("recording cancelled by user");
                             let _ = rec.stop();
                             (self.on_event)(PipelineEvent::Cancelled);
                             continue;
                         }
                     }
-                    if let Some((_, _, started)) = &current {
+                    if let Some((_, started)) = &current {
                         if started.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS) {
-                            if let Some((rec, _lvl_rx, _)) = current.take() {
+                            if let Some((rec, _)) = current.take() {
                                 tracing::warn!("max recording duration reached, auto-stopping");
                                 (self.on_event)(PipelineEvent::Error {
                                     message: "Max duration reached".into(),

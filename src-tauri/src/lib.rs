@@ -105,7 +105,7 @@ fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
     let scale = m.scale_factor();
     let m_size = m.size();
     let m_pos = m.position();
-    let w = 280.0 * scale;
+    let w = 340.0 * scale;
     let h = 50.0 * scale;
     let x = m_pos.x as f64 + (m_size.width as f64 - w) / 2.0;
     let y = m_pos.y as f64 + m_size.height as f64 - h - 40.0 * scale;
@@ -195,12 +195,12 @@ pub fn run() {
             .resizable(false)
             .focused(false)
             .shadow(false)
-            .inner_size(280.0, 50.0)
+            .inner_size(340.0, 50.0)
             .build()?;
             if let Some(monitor) = overlay.primary_monitor()? {
                 let s = monitor.size();
                 let scale = monitor.scale_factor();
-                let w = 280.0 * scale;
+                let w = 340.0 * scale;
                 let h = 50.0 * scale;
                 let x = (s.width as f64 - w) / 2.0;
                 let y = s.height as f64 - h - 40.0 * scale;
