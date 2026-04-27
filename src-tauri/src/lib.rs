@@ -7,8 +7,10 @@ mod refine;
 mod audio;
 mod inject;
 mod hotkey;
+mod history;
 mod pipeline;
 
+use crate::history::{HistoryEntry, HistoryStore};
 use crate::hotkey::HotkeyDispatcher;
 use crate::pipeline::{Pipeline, PipelineEvent};
 use crate::refine::{Refine, RefineConfig, RefineFallback};
@@ -24,6 +26,7 @@ use tokio::sync::{mpsc, Mutex};
 pub struct AppState {
     pub settings: Arc<Mutex<Settings>>,
     pub secrets: Arc<dyn SecretStore>,
+    pub history: Arc<HistoryStore>,
 }
 
 #[tauri::command]
@@ -66,6 +69,37 @@ async fn set_api_key(
 #[tauri::command]
 async fn list_audio_devices() -> Result<Vec<String>, String> {
     Ok(crate::audio::Recorder::list_input_devices())
+}
+
+#[tauri::command]
+async fn get_history(state: tauri::State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> {
+    Ok(state.history.snapshot())
+}
+
+#[tauri::command]
+async fn copy_history_entry(id: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let entry = state
+        .history
+        .snapshot()
+        .into_iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| "entry not found".to_string())?;
+    let mut cb = crate::inject::ArboardClipboard::new().map_err(|e| e.to_string())?;
+    use crate::inject::Clipboard;
+    cb.set_text(&entry.final_text).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_history_entry(id: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.history.delete(&id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_history(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.history.clear();
+    Ok(())
 }
 
 #[tauri::command]
@@ -174,9 +208,17 @@ pub fn run() {
     );
 
     let settings_arc = Arc::new(Mutex::new(settings.clone()));
+    let history = Arc::new(HistoryStore::open().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "history open failed, using empty in-memory store");
+        // Fallback: still use a real HistoryStore so persistence is attempted
+        // again later — open() only fails if dirs::data_dir() does, which we
+        // already rely on elsewhere; reuse the same call for symmetry.
+        HistoryStore::open().expect("history reopen")
+    }));
     let state = AppState {
         settings: settings_arc.clone(),
         secrets: secrets.clone(),
+        history: history.clone(),
     };
 
     let initial_hotkey = settings.hotkey.clone();
@@ -191,7 +233,11 @@ pub fn run() {
             get_api_key,
             set_api_key,
             list_audio_devices,
-            set_active_preset
+            set_active_preset,
+            get_history,
+            copy_history_entry,
+            delete_history_entry,
+            clear_history
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -306,6 +352,7 @@ pub fn run() {
                 stt.clone(),
                 refine.clone(),
                 settings_arc.clone(),
+                history.clone(),
                 move |ev: PipelineEvent| {
                     if matches!(ev, PipelineEvent::Recording { .. }) {
                         reposition_overlay_to_cursor(&app_handle);

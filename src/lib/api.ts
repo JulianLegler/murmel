@@ -34,6 +34,14 @@ export type Settings = {
   presets: PresetStore;
 };
 
+export type HistoryEntry = {
+  id: string;
+  timestamp: number;
+  raw: string;
+  final_text: string;
+  preset_name: string | null;
+};
+
 export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (s: Settings) => invoke<void>("save_settings", { new: s }),
@@ -43,4 +51,10 @@ export const api = {
   listAudioDevices: () => invoke<string[]>("list_audio_devices"),
   setActivePreset: (id: string) =>
     invoke<void>("set_active_preset", { id }),
+  getHistory: () => invoke<HistoryEntry[]>("get_history"),
+  copyHistoryEntry: (id: string) =>
+    invoke<void>("copy_history_entry", { id }),
+  deleteHistoryEntry: (id: string) =>
+    invoke<void>("delete_history_entry", { id }),
+  clearHistory: () => invoke<void>("clear_history"),
 };

@@ -1,5 +1,6 @@
 use crate::{
     audio::{duration_ms, encode_wav, LevelEvent, Recorder},
+    history::HistoryStore,
     hotkey::HotkeyEvent,
     inject,
     presets::Preset,
@@ -29,6 +30,7 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
     stt: Arc<Stt>,
     refine: Arc<Refine>,
     settings: Arc<Mutex<Settings>>,
+    history: Arc<HistoryStore>,
     on_event: Arc<E>,
     cancel: Arc<AtomicBool>,
 }
@@ -38,12 +40,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         stt: Arc<Stt>,
         refine: Arc<Refine>,
         settings: Arc<Mutex<Settings>>,
+        history: Arc<HistoryStore>,
         on_event: E,
     ) -> Self {
         Self {
             stt,
             refine,
             settings,
+            history,
             on_event: Arc::new(on_event),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -238,6 +242,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             let s = self.settings.lock().await;
             s.presets.active().cloned()
         };
+        let raw_for_history = raw.clone();
+        let preset_name = preset_opt.as_ref().map(|p| p.name.clone());
         let final_text = match preset_opt {
             Some(p) if !p.skip_refine => {
                 (self.on_event)(PipelineEvent::Refining);
@@ -282,10 +288,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
         };
         tracing::info!(text_len = final_text.len(), "process: pasting");
+        self.history
+            .append(raw_for_history, final_text.clone(), preset_name);
         if let Err(e) = inject::inject(&final_text, &mut cb, &mut ks).await {
             tracing::warn!(error = %e, "process: inject failed");
             (self.on_event)(PipelineEvent::Error {
-                message: format!("inject: {e}"),
+                message: format!("inject: {e} (text saved to history)"),
             });
             return;
         }

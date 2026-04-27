@@ -4,9 +4,10 @@
   import General from "$lib/views/General.svelte";
   import Keys from "$lib/views/Keys.svelte";
   import Presets from "$lib/views/Presets.svelte";
+  import History from "$lib/views/History.svelte";
   import FirstRun from "$lib/views/FirstRun.svelte";
 
-  let tab = $state<"general" | "keys" | "presets">("general");
+  let tab = $state<"general" | "keys" | "presets" | "history">("general");
   let settings = $state<Settings | null>(null);
   let firstRun = $state(false);
 
@@ -30,14 +31,17 @@
       <button class:active={tab === "general"} onclick={() => (tab = "general")}>General</button>
       <button class:active={tab === "keys"} onclick={() => (tab = "keys")}>API Keys</button>
       <button class:active={tab === "presets"} onclick={() => (tab = "presets")}>Presets</button>
+      <button class:active={tab === "history"} onclick={() => (tab = "history")}>History</button>
     </nav>
     <hr />
     {#if tab === "general"}
       <General bind:settings={settings} onchange={save} />
     {:else if tab === "keys"}
       <Keys />
-    {:else}
+    {:else if tab === "presets"}
       <Presets bind:settings={settings} onchange={save} />
+    {:else}
+      <History />
     {/if}
   {/if}
 </main>
