@@ -1,5 +1,7 @@
 use crate::presets::Preset;
+use crate::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
@@ -12,6 +14,8 @@ pub enum RefineError {
     Network(String),
     #[error("empty response")]
     Empty,
+    #[error("missing api key")]
+    MissingKey,
 }
 
 #[derive(Clone)]
@@ -50,6 +54,8 @@ struct ChatMsg {
 pub struct Refine {
     client: reqwest::Client,
     cfg: RefineConfig,
+    secrets: Option<Arc<dyn SecretStore>>,
+    key_name: Option<String>,
 }
 
 impl Refine {
@@ -60,10 +66,32 @@ impl Refine {
                 .build()
                 .unwrap(),
             cfg,
+            secrets: None,
+            key_name: None,
+        }
+    }
+
+    pub fn with_secret_source(mut self, secrets: Arc<dyn SecretStore>, key_name: &str) -> Self {
+        self.secrets = Some(secrets);
+        self.key_name = Some(key_name.to_string());
+        self
+    }
+
+    fn resolve_key(&self) -> Result<String, RefineError> {
+        if let (Some(s), Some(name)) = (&self.secrets, &self.key_name) {
+            match s.get(name) {
+                Ok(Some(k)) if !k.is_empty() => Ok(k),
+                _ => Err(RefineError::MissingKey),
+            }
+        } else if !self.cfg.api_key.is_empty() {
+            Ok(self.cfg.api_key.clone())
+        } else {
+            Err(RefineError::MissingKey)
         }
     }
 
     pub async fn refine(&self, preset: &Preset, raw_text: &str) -> Result<String, RefineError> {
+        let key = self.resolve_key()?;
         let model = preset
             .model_override
             .as_deref()
@@ -86,7 +114,7 @@ impl Refine {
         let resp = self
             .client
             .post(url)
-            .bearer_auth(&self.cfg.api_key)
+            .bearer_auth(&key)
             .json(&body)
             .send()
             .await

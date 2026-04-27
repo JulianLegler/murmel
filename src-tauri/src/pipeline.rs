@@ -159,12 +159,22 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 t
             }
             Err(SttError::Auth) => {
+                tracing::warn!("process: whisper rejected key (401)");
                 (self.on_event)(PipelineEvent::Error {
                     message: "Invalid OpenAI API key".into(),
                 });
                 return;
             }
+            Err(SttError::MissingKey) => {
+                tracing::warn!("process: no openai key set");
+                (self.on_event)(PipelineEvent::Error {
+                    message: "Set your OpenAI API key in Settings".into(),
+                });
+                return;
+            }
             Err(e) => {
+                tracing::warn!(error = %e, "process: whisper failed");
+                let _logged = &e;
                 if let Some(dir) = dirs::data_dir().map(|d| d.join("whisper").join("failed")) {
                     let _ = std::fs::create_dir_all(&dir);
                     let ts = std::time::SystemTime::now()
@@ -195,9 +205,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 match self.refine.refine(&p, &raw).await {
                     Ok(t) => t,
                     Err(RefineError::Auth) => {
+                        tracing::warn!("refine: openrouter rejected key (401), pasting raw");
                         (self.on_event)(PipelineEvent::Error {
                             message: "Invalid OpenRouter API key — pasting raw".into(),
                         });
+                        raw
+                    }
+                    Err(RefineError::MissingKey) => {
+                        tracing::info!("refine: no openrouter key, pasting raw");
                         raw
                     }
                     Err(e) => {
@@ -227,12 +242,15 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 return;
             }
         };
+        tracing::info!(text_len = final_text.len(), "process: pasting");
         if let Err(e) = inject::inject(&final_text, &mut cb, &mut ks).await {
+            tracing::warn!(error = %e, "process: inject failed");
             (self.on_event)(PipelineEvent::Error {
                 message: format!("inject: {e}"),
             });
             return;
         }
+        tracing::info!("process: done");
         (self.on_event)(PipelineEvent::Done);
     }
 }

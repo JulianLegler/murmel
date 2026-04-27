@@ -1,4 +1,6 @@
+use crate::secrets::SecretStore;
 use serde::Deserialize;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
@@ -11,6 +13,8 @@ pub enum SttError {
     Server(String),
     #[error("network: {0}")]
     Network(String),
+    #[error("missing api key")]
+    MissingKey,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +33,8 @@ pub struct SttConfig {
 pub struct Stt {
     client: reqwest::Client,
     cfg: SttConfig,
+    secrets: Option<Arc<dyn SecretStore>>,
+    key_name: Option<String>,
 }
 
 impl Stt {
@@ -39,6 +45,27 @@ impl Stt {
                 .build()
                 .unwrap(),
             cfg,
+            secrets: None,
+            key_name: None,
+        }
+    }
+
+    pub fn with_secret_source(mut self, secrets: Arc<dyn SecretStore>, key_name: &str) -> Self {
+        self.secrets = Some(secrets);
+        self.key_name = Some(key_name.to_string());
+        self
+    }
+
+    fn resolve_key(&self) -> Result<String, SttError> {
+        if let (Some(s), Some(name)) = (&self.secrets, &self.key_name) {
+            match s.get(name) {
+                Ok(Some(k)) if !k.is_empty() => Ok(k),
+                _ => Err(SttError::MissingKey),
+            }
+        } else if !self.cfg.api_key.is_empty() {
+            Ok(self.cfg.api_key.clone())
+        } else {
+            Err(SttError::MissingKey)
         }
     }
 
@@ -75,6 +102,7 @@ impl Stt {
     }
 
     async fn transcribe_once(&self, wav: Vec<u8>) -> Result<String, SttError> {
+        let key = self.resolve_key()?;
         let url = format!("{}/v1/audio/transcriptions", self.cfg.base_url);
         let mut form = reqwest::multipart::Form::new()
             .text("model", self.cfg.model.clone())
@@ -91,7 +119,7 @@ impl Stt {
         let resp = self
             .client
             .post(url)
-            .bearer_auth(&self.cfg.api_key)
+            .bearer_auth(&key)
             .multipart(form)
             .send()
             .await

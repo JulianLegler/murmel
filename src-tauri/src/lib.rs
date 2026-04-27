@@ -86,21 +86,27 @@ pub fn run() {
         .flatten()
         .unwrap_or_default();
 
-    let stt = Arc::new(Stt::new(SttConfig {
-        base_url: "https://api.openai.com".into(),
-        api_key: openai,
-        model: settings.stt_model.clone(),
-        language: if settings.language == "auto" {
-            None
-        } else {
-            Some(settings.language.clone())
-        },
-    }));
-    let refine = Arc::new(Refine::new(RefineConfig {
-        base_url: "https://openrouter.ai/api".into(),
-        api_key: openrouter,
-        default_model: settings.refine_model.clone(),
-    }));
+    let stt = Arc::new(
+        Stt::new(SttConfig {
+            base_url: "https://api.openai.com".into(),
+            api_key: openai,
+            model: settings.stt_model.clone(),
+            language: if settings.language == "auto" {
+                None
+            } else {
+                Some(settings.language.clone())
+            },
+        })
+        .with_secret_source(secrets.clone(), KEY_OPENAI),
+    );
+    let refine = Arc::new(
+        Refine::new(RefineConfig {
+            base_url: "https://openrouter.ai/api".into(),
+            api_key: openrouter,
+            default_model: settings.refine_model.clone(),
+        })
+        .with_secret_source(secrets.clone(), KEY_OPENROUTER),
+    );
 
     let settings_arc = Arc::new(Mutex::new(settings.clone()));
     let state = AppState {
