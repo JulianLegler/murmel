@@ -116,10 +116,15 @@ async fn set_active_preset(
     Ok(())
 }
 
-/// Move the overlay window to the bottom-center of whichever monitor contains
-/// the cursor right now. Used to keep the indicator on the screen the user is
-/// actually working on.
-fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
+const OVERLAY_W: f64 = 340.0;
+const OVERLAY_PILL_H: f64 = 50.0;
+const OVERLAY_BOTTOM_GAP: f64 = 40.0;
+
+/// Move the overlay to the bottom-center of whichever monitor contains the
+/// cursor right now, sized to `inner_height` logical pixels. The bottom edge
+/// of the window stays anchored at the bottom of the screen so the pill
+/// itself doesn't move when the window grows for the dropdown.
+fn place_overlay(app: &tauri::AppHandle, inner_height: f64) {
     let Some(overlay) = app.get_webview_window("overlay") else {
         tracing::warn!("overlay window not found for repositioning");
         return;
@@ -153,13 +158,27 @@ fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
     let scale = m.scale_factor();
     let m_size = m.size();
     let m_pos = m.position();
-    let w = 340.0 * scale;
-    let h = 240.0 * scale;
+    let w = OVERLAY_W * scale;
+    let h = inner_height * scale;
     let x = m_pos.x as f64 + (m_size.width as f64 - w) / 2.0;
-    let y = m_pos.y as f64 + m_size.height as f64 - h - 40.0 * scale;
+    let y = m_pos.y as f64 + m_size.height as f64 - h - OVERLAY_BOTTOM_GAP * scale;
+    if let Err(e) = overlay.set_size(tauri::LogicalSize::new(OVERLAY_W, inner_height)) {
+        tracing::warn!(error = %e, "overlay set_size failed");
+    }
     if let Err(e) = overlay.set_position(tauri::PhysicalPosition::new(x, y)) {
         tracing::warn!(error = %e, "overlay set_position failed");
     }
+}
+
+fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
+    place_overlay(app, OVERLAY_PILL_H);
+}
+
+#[tauri::command]
+async fn set_overlay_expanded(expanded: bool, app: tauri::AppHandle) -> Result<(), String> {
+    let h = if expanded { 240.0 } else { OVERLAY_PILL_H };
+    place_overlay(&app, h);
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -237,7 +256,8 @@ pub fn run() {
             get_history,
             copy_history_entry,
             delete_history_entry,
-            clear_history
+            clear_history,
+            set_overlay_expanded
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -256,13 +276,13 @@ pub fn run() {
             .resizable(false)
             .focused(false)
             .shadow(false)
-            .inner_size(340.0, 240.0)
+            .inner_size(340.0, 50.0)
             .build()?;
             if let Some(monitor) = overlay.primary_monitor()? {
                 let s = monitor.size();
                 let scale = monitor.scale_factor();
                 let w = 340.0 * scale;
-                let h = 240.0 * scale;
+                let h = 50.0 * scale;
                 let x = (s.width as f64 - w) / 2.0;
                 let y = s.height as f64 - h - 40.0 * scale;
                 let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));

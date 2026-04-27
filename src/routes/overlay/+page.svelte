@@ -34,10 +34,24 @@
   async function pickPreset(id: string) {
     activeId = id;
     menuOpen = false;
+    api.setOverlayExpanded(false).catch(() => {});
     try {
       await api.setActivePreset(id);
     } catch (e) {
       console.warn("[overlay] setActivePreset failed", e);
+    }
+  }
+
+  async function toggleMenu(e: MouseEvent) {
+    e.stopPropagation();
+    const next = !menuOpen;
+    if (next) {
+      // Expand window FIRST so the menu has room to render and be clickable.
+      await api.setOverlayExpanded(true).catch(() => {});
+    }
+    menuOpen = next;
+    if (!next) {
+      api.setOverlayExpanded(false).catch(() => {});
     }
   }
 
@@ -125,6 +139,7 @@
     const handler = (ev: MouseEvent) => {
       if (!(ev.target as HTMLElement).closest(".preset-wrap")) {
         menuOpen = false;
+        api.setOverlayExpanded(false).catch(() => {});
       }
     };
     if (menuOpen) {
@@ -154,10 +169,7 @@
       <button
         class="preset-btn"
         title="Active preset"
-        onclick={(e) => {
-          e.stopPropagation();
-          menuOpen = !menuOpen;
-        }}
+        onclick={toggleMenu}
       >
         {activeName} <span class="caret">▾</span>
       </button>

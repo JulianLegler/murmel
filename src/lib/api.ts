@@ -57,4 +57,6 @@ export const api = {
   deleteHistoryEntry: (id: string) =>
     invoke<void>("delete_history_entry", { id }),
   clearHistory: () => invoke<void>("clear_history"),
+  setOverlayExpanded: (expanded: boolean) =>
+    invoke<void>("set_overlay_expanded", { expanded }),
 };
