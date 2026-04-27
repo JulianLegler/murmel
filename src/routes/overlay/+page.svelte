@@ -42,17 +42,10 @@
     }
   }
 
-  async function toggleMenu(e: MouseEvent) {
+  function toggleMenu(e: MouseEvent) {
     e.stopPropagation();
-    const next = !menuOpen;
-    if (next) {
-      // Expand window FIRST so the menu has room to render and be clickable.
-      await api.setOverlayExpanded(true).catch(() => {});
-    }
-    menuOpen = next;
-    if (!next) {
-      api.setOverlayExpanded(false).catch(() => {});
-    }
+    menuOpen = !menuOpen;
+    api.setOverlayExpanded(menuOpen).catch(() => {});
   }
 
   function pushLevel(v: number) {

@@ -117,16 +117,20 @@ async fn set_active_preset(
 }
 
 const OVERLAY_W: f64 = 340.0;
+const OVERLAY_FULL_H: f64 = 240.0;
 const OVERLAY_PILL_H: f64 = 50.0;
 const OVERLAY_BOTTOM_GAP: f64 = 40.0;
 
+/// Shared with the cursor-polling thread: when true, the pill's interactive
+/// region extends to the full window so the open dropdown can be clicked.
+static OVERLAY_EXPANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Move the overlay to the bottom-center of whichever monitor contains the
-/// cursor right now, sized to `inner_height` logical pixels. The bottom edge
-/// of the window stays anchored at the bottom of the screen so the pill
-/// itself doesn't move when the window grows for the dropdown.
-fn place_overlay(app: &tauri::AppHandle, inner_height: f64) {
+/// cursor right now. The window's size never changes — it's always the full
+/// 340x240 — only its position; the empty area above the pill is rendered
+/// transparent and made click-through via `ignore_cursor_events`.
+fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
     let Some(overlay) = app.get_webview_window("overlay") else {
-        tracing::warn!("overlay window not found for repositioning");
         return;
     };
     let cursor = match app.cursor_position() {
@@ -159,49 +163,56 @@ fn place_overlay(app: &tauri::AppHandle, inner_height: f64) {
     let m_size = m.size();
     let m_pos = m.position();
     let w = OVERLAY_W * scale;
-    let h = inner_height * scale;
+    let h = OVERLAY_FULL_H * scale;
     let x = m_pos.x as f64 + (m_size.width as f64 - w) / 2.0;
     let y = m_pos.y as f64 + m_size.height as f64 - h - OVERLAY_BOTTOM_GAP * scale;
-
-    #[cfg(windows)]
-    {
-        if let Ok(hwnd) = overlay.hwnd() {
-            use windows::Win32::Foundation::HWND;
-            use windows::Win32::UI::WindowsAndMessaging::{
-                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
-            };
-            unsafe {
-                let _ = SetWindowPos(
-                    HWND(hwnd.0),
-                    HWND_TOPMOST,
-                    x as i32,
-                    y as i32,
-                    w as i32,
-                    h as i32,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-            }
-            return;
-        }
-    }
-    // Non-Windows fallback (also runs if hwnd lookup fails on Windows).
-    if let Err(e) = overlay.set_size(tauri::LogicalSize::new(OVERLAY_W, inner_height)) {
-        tracing::warn!(error = %e, "overlay set_size failed");
-    }
     if let Err(e) = overlay.set_position(tauri::PhysicalPosition::new(x, y)) {
         tracing::warn!(error = %e, "overlay set_position failed");
     }
 }
 
-fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
-    place_overlay(app, OVERLAY_PILL_H);
+#[tauri::command]
+async fn set_overlay_expanded(expanded: bool) -> Result<(), String> {
+    OVERLAY_EXPANDED.store(expanded, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
-#[tauri::command]
-async fn set_overlay_expanded(expanded: bool, app: tauri::AppHandle) -> Result<(), String> {
-    let h = if expanded { 240.0 } else { OVERLAY_PILL_H };
-    place_overlay(&app, h);
-    Ok(())
+/// Background thread that toggles the overlay's `ignore_cursor_events` so the
+/// transparent area above the pill stays click-through, but the pill itself
+/// (or the whole window when the dropdown is open) accepts mouse events.
+fn spawn_cursor_passthrough_thread(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut last_passthrough = true;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let Some(overlay) = app.get_webview_window("overlay") else {
+                continue;
+            };
+            let Ok(cursor) = app.cursor_position() else { continue };
+            let Ok(win_pos) = overlay.outer_position() else { continue };
+            let Ok(win_size) = overlay.outer_size() else { continue };
+
+            let expanded = OVERLAY_EXPANDED.load(std::sync::atomic::Ordering::Acquire);
+            let scale = overlay.scale_factor().unwrap_or(1.0);
+            let active_top = if expanded {
+                win_pos.y as f64
+            } else {
+                win_pos.y as f64 + win_size.height as f64 - OVERLAY_PILL_H * scale
+            };
+            let in_x = cursor.x >= win_pos.x as f64
+                && cursor.x < win_pos.x as f64 + win_size.width as f64;
+            let in_y = cursor.y >= active_top
+                && cursor.y < win_pos.y as f64 + win_size.height as f64;
+            let want_passthrough = !(in_x && in_y);
+            if want_passthrough != last_passthrough {
+                if let Err(e) = overlay.set_ignore_cursor_events(want_passthrough) {
+                    tracing::warn!(error = %e, "set_ignore_cursor_events failed");
+                } else {
+                    last_passthrough = want_passthrough;
+                }
+            }
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -299,17 +310,21 @@ pub fn run() {
             .resizable(false)
             .focused(false)
             .shadow(false)
-            .inner_size(340.0, 50.0)
+            .inner_size(OVERLAY_W, OVERLAY_FULL_H)
             .build()?;
+            // Window is fully transparent above the pill; rely on
+            // ignore_cursor_events to keep that area click-through.
+            let _ = overlay.set_ignore_cursor_events(true);
             if let Some(monitor) = overlay.primary_monitor()? {
                 let s = monitor.size();
                 let scale = monitor.scale_factor();
-                let w = 340.0 * scale;
-                let h = 50.0 * scale;
+                let w = OVERLAY_W * scale;
+                let h = OVERLAY_FULL_H * scale;
                 let x = (s.width as f64 - w) / 2.0;
-                let y = s.height as f64 - h - 40.0 * scale;
+                let y = s.height as f64 - h - OVERLAY_BOTTOM_GAP * scale;
                 let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
             }
+            spawn_cursor_passthrough_thread(app.handle().clone());
 
             // Tray icon with active-preset submenu, Settings, Quit
             let presets_snapshot: Vec<(String, String)> = {
