@@ -70,7 +70,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                             continue;
                         }
                         let me = self.clone();
-                        tokio::spawn(async move { me.process(samples).await });
+                        tokio::task::spawn_local(async move { me.process(samples).await });
                     }
                 }
             }
