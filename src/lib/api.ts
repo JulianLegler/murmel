@@ -41,4 +41,6 @@ export const api = {
   setApiKey: (name: string, value: string) =>
     invoke<void>("set_api_key", { name, value }),
   listAudioDevices: () => invoke<string[]>("list_audio_devices"),
+  setActivePreset: (id: string) =>
+    invoke<void>("set_active_preset", { id }),
 };

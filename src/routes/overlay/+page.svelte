@@ -1,6 +1,7 @@
 <script lang="ts">
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
+  import { api, type Preset } from "$lib/api";
 
   type Ev =
     | { kind: "recording"; level: number }
@@ -16,6 +17,29 @@
   let visible = $state(true);
   let recording = $state(false);
   let history = $state<number[]>(new Array(BAR_COUNT).fill(0));
+  let presets = $state<Preset[]>([]);
+  let activeId = $state<string | null>(null);
+  let menuOpen = $state(false);
+
+  async function loadPresets() {
+    try {
+      const s = await api.getSettings();
+      presets = s.presets.presets;
+      activeId = s.presets.active_id;
+    } catch (e) {
+      console.warn("[overlay] loadPresets failed", e);
+    }
+  }
+
+  async function pickPreset(id: string) {
+    activeId = id;
+    menuOpen = false;
+    try {
+      await api.setActivePreset(id);
+    } catch (e) {
+      console.warn("[overlay] setActivePreset failed", e);
+    }
+  }
 
   function pushLevel(v: number) {
     // Light compression so quiet speech shows clearly without clipping shouts.
@@ -44,8 +68,13 @@
     }
   }
 
+  let unlistenPreset: (() => void) | null = null;
   onMount(async () => {
     console.log("[overlay] mount, registering pipeline listener");
+    await loadPresets();
+    unlistenPreset = await listen<string>("active_preset_changed", (e) => {
+      activeId = e.payload;
+    });
     unlisten = await listen<Ev>("pipeline", (e) => {
       console.log("[overlay] pipeline event", e.payload);
       const p = e.payload;
@@ -89,7 +118,25 @@
 
   onDestroy(() => {
     if (unlisten) unlisten();
+    if (unlistenPreset) unlistenPreset();
   });
+
+  $effect(() => {
+    const handler = (ev: MouseEvent) => {
+      if (!(ev.target as HTMLElement).closest(".preset-wrap")) {
+        menuOpen = false;
+      }
+    };
+    if (menuOpen) {
+      window.addEventListener("click", handler);
+      return () => window.removeEventListener("click", handler);
+    }
+  });
+
+  const activeName = $derived(
+    presets.find((p) => p.id === activeId)?.name ?? "—"
+  );
+
 </script>
 
 {#if visible}
@@ -103,6 +150,31 @@
         {/each}
       </div>
     {/if}
+    <div class="preset-wrap">
+      <button
+        class="preset-btn"
+        title="Active preset"
+        onclick={(e) => {
+          e.stopPropagation();
+          menuOpen = !menuOpen;
+        }}
+      >
+        {activeName} <span class="caret">▾</span>
+      </button>
+      {#if menuOpen}
+        <div class="menu">
+          {#each presets as p (p.id)}
+            <button
+              class="menu-item"
+              class:active={p.id === activeId}
+              onclick={() => pickPreset(p.id)}
+            >
+              {p.name}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
   </div>
 {/if}
 
@@ -161,5 +233,63 @@
     border-radius: 2px;
     transition: height 80ms ease-out;
     min-height: 8%;
+  }
+  .preset-wrap {
+    position: relative;
+  }
+  .preset-btn {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ddd;
+    border: none;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-family: inherit;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .preset-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    color: #fff;
+  }
+  .caret {
+    font-size: 10px;
+    opacity: 0.7;
+  }
+  .menu {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    right: 0;
+    background: rgba(28, 28, 28, 0.97);
+    border-radius: 10px;
+    padding: 4px;
+    min-width: 140px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(8px);
+    display: flex;
+    flex-direction: column;
+  }
+  .menu-item {
+    background: transparent;
+    color: #ddd;
+    border: none;
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-family: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .menu-item:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+  }
+  .menu-item.active {
+    background: rgba(255, 51, 51, 0.25);
+    color: #fff;
   }
 </style>

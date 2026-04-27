@@ -68,6 +68,20 @@ async fn list_audio_devices() -> Result<Vec<String>, String> {
     Ok(crate::audio::Recorder::list_input_devices())
 }
 
+#[tauri::command]
+async fn set_active_preset(
+    id: String,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let mut s = state.settings.lock().await;
+    s.presets.set_active(&id).map_err(|e| e.to_string())?;
+    let path = Settings::config_path().map_err(|e| e.to_string())?;
+    s.save(&path).map_err(|e| e.to_string())?;
+    let _ = app.emit("active_preset_changed", &id);
+    Ok(())
+}
+
 /// Move the overlay window to the bottom-center of whichever monitor contains
 /// the cursor right now. Used to keep the indicator on the screen the user is
 /// actually working on.
@@ -176,7 +190,8 @@ pub fn run() {
             save_settings,
             get_api_key,
             set_api_key,
-            list_audio_devices
+            list_audio_devices,
+            set_active_preset
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
