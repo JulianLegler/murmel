@@ -39,10 +39,52 @@
     if (text.length <= max) return text;
     return text.slice(0, max) + "…";
   }
+
+  function formatCost(usd: number): string {
+    if (usd === 0) return "$0";
+    if (usd < 0.001) return "<$0.001";
+    return `$${usd.toFixed(4)}`;
+  }
+
+  function formatDuration(secs: number): string {
+    if (secs < 1) return `${Math.round(secs * 1000)}ms`;
+    if (secs < 60) return `${secs.toFixed(1)}s`;
+    return `${Math.floor(secs / 60)}m ${Math.round(secs % 60)}s`;
+  }
+
+  function entryTotal(e: HistoryEntry): number {
+    return e.stt_cost_usd + (e.refine_cost_usd ?? 0);
+  }
+
+  const totalCost = $derived(
+    entries.reduce((acc, e) => acc + entryTotal(e), 0)
+  );
+
+  function tooltipFor(e: HistoryEntry): string {
+    const parts: string[] = [];
+    parts.push(
+      `Whisper: ${formatDuration(e.audio_seconds)} → ${formatCost(e.stt_cost_usd)}`
+    );
+    if (e.refine_model) {
+      const tokens =
+        e.refine_input_tokens != null && e.refine_output_tokens != null
+          ? ` (${e.refine_input_tokens} in / ${e.refine_output_tokens} out)`
+          : "";
+      const cost =
+        e.refine_cost_usd != null ? formatCost(e.refine_cost_usd) : "?";
+      parts.push(`Refine ${e.refine_model}${tokens} → ${cost}`);
+    }
+    return parts.join("\n");
+  }
 </script>
 
 <div class="header">
-  <p>Last {entries.length} dictations. Stored locally only.</p>
+  <p>
+    Last {entries.length} dictations. Stored locally only.
+    {#if totalCost > 0}
+      <span class="total">Total: {formatCost(totalCost)}</span>
+    {/if}
+  </p>
   <button onclick={load}>Refresh</button>
   {#if entries.length > 0}
     <button class="danger" onclick={clearAll}>Clear all</button>
@@ -58,6 +100,10 @@
         <div class="meta">
           <span class="ts">{formatTime(e.timestamp)}</span>
           {#if e.preset_name}<span class="preset">{e.preset_name}</span>{/if}
+          {#if e.audio_seconds > 0}
+            <span class="duration">{formatDuration(e.audio_seconds)}</span>
+          {/if}
+          <span class="cost" title={tooltipFor(e)}>{formatCost(entryTotal(e))}</span>
         </div>
         <div class="text">{preview(e.final_text)}</div>
         {#if e.raw !== e.final_text}
@@ -118,6 +164,26 @@
     background: #e8e8e8;
     padding: 1px 6px;
     border-radius: 999px;
+  }
+  .duration {
+    color: #666;
+  }
+  .cost {
+    margin-left: auto;
+    background: #f0f7ff;
+    color: #2266aa;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+    cursor: help;
+  }
+  .total {
+    margin-left: 12px;
+    background: #f0f7ff;
+    color: #2266aa;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
   }
   .text {
     font-size: 13px;

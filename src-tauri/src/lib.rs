@@ -9,6 +9,7 @@ mod inject;
 mod hotkey;
 mod history;
 mod pipeline;
+mod pricing;
 
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::hotkey::HotkeyDispatcher;

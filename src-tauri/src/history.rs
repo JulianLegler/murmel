@@ -13,6 +13,28 @@ pub struct HistoryEntry {
     pub raw: String,
     pub final_text: String,
     pub preset_name: Option<String>,
+    #[serde(default)]
+    pub audio_seconds: f32,
+    #[serde(default)]
+    pub stt_cost_usd: f32,
+    #[serde(default)]
+    pub refine_model: Option<String>,
+    #[serde(default)]
+    pub refine_input_tokens: Option<u32>,
+    #[serde(default)]
+    pub refine_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub refine_cost_usd: Option<f32>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CostInfo {
+    pub audio_seconds: f32,
+    pub stt_cost_usd: f32,
+    pub refine_model: Option<String>,
+    pub refine_input_tokens: Option<u32>,
+    pub refine_output_tokens: Option<u32>,
+    pub refine_cost_usd: Option<f32>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -40,13 +62,25 @@ impl HistoryStore {
         })
     }
 
-    pub fn append(&self, raw: String, final_text: String, preset_name: Option<String>) {
+    pub fn append(
+        &self,
+        raw: String,
+        final_text: String,
+        preset_name: Option<String>,
+        cost: CostInfo,
+    ) {
         let entry = HistoryEntry {
             id: Uuid::new_v4().to_string(),
             timestamp: now_secs(),
             raw,
             final_text,
             preset_name,
+            audio_seconds: cost.audio_seconds,
+            stt_cost_usd: cost.stt_cost_usd,
+            refine_model: cost.refine_model,
+            refine_input_tokens: cost.refine_input_tokens,
+            refine_output_tokens: cost.refine_output_tokens,
+            refine_cost_usd: cost.refine_cost_usd,
         };
         let mut inner = self.inner.lock().unwrap();
         inner.entries.push(entry);

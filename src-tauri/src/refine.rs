@@ -41,6 +41,8 @@ struct ChatReq<'a> {
 #[derive(Deserialize)]
 struct ChatResp {
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<TokenUsage>,
 }
 #[derive(Deserialize)]
 struct Choice {
@@ -49,6 +51,21 @@ struct Choice {
 #[derive(Deserialize)]
 struct ChatMsg {
     content: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    #[serde(default)]
+    pub completion_tokens: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefineResult {
+    pub text: String,
+    pub model: String,
+    pub usage: Option<TokenUsage>,
 }
 
 pub struct RefineFallback {
@@ -126,8 +143,13 @@ impl Refine {
         Err(RefineError::MissingKey)
     }
 
-    pub async fn refine(&self, preset: &Preset, raw_text: &str) -> Result<String, RefineError> {
+    pub async fn refine(
+        &self,
+        preset: &Preset,
+        raw_text: &str,
+    ) -> Result<RefineResult, RefineError> {
         let (base_url, model, key) = self.resolve_provider(preset)?;
+        let model_owned = model.clone();
         let model = model.as_str();
         let body = ChatReq {
             model,
@@ -158,13 +180,18 @@ impl Refine {
                     .json()
                     .await
                     .map_err(|e| RefineError::Network(e.to_string()))?;
+                let usage = parsed.usage;
                 let txt = parsed
                     .choices
                     .into_iter()
                     .next()
                     .map(|c| c.message.content)
                     .ok_or(RefineError::Empty)?;
-                Ok(txt.trim().to_string())
+                Ok(RefineResult {
+                    text: txt.trim().to_string(),
+                    model: model_owned,
+                    usage,
+                })
             }
             401 => Err(RefineError::Auth),
             s => Err(RefineError::Server(format!("status {s}"))),
@@ -201,14 +228,17 @@ mod tests {
         let _m = s
             .mock("POST", "/v1/chat/completions")
             .with_status(200)
-            .with_body(r#"{"choices":[{"message":{"content":"  refined  "}}]}"#)
+            .with_body(
+                r#"{"choices":[{"message":{"content":"  refined  "}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+            )
             .create_async()
             .await;
         let r = Refine::new(cfg(s.url()))
             .refine(&preset(), "hello")
             .await
             .unwrap();
-        assert_eq!(r, "refined");
+        assert_eq!(r.text, "refined");
+        assert_eq!(r.usage.unwrap().prompt_tokens, 3);
     }
 
     #[tokio::test]
@@ -256,7 +286,8 @@ mod tests {
             .await;
         let mut p = preset();
         p.model_override = Some("custom/model".into());
-        Refine::new(cfg(s.url())).refine(&p, "hi").await.unwrap();
+        let r = Refine::new(cfg(s.url())).refine(&p, "hi").await.unwrap();
+        assert_eq!(r.model, "custom/model");
         m.assert_async().await;
     }
 }

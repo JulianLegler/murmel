@@ -40,6 +40,12 @@ export type HistoryEntry = {
   raw: string;
   final_text: string;
   preset_name: string | null;
+  audio_seconds: number;
+  stt_cost_usd: number;
+  refine_model: string | null;
+  refine_input_tokens: number | null;
+  refine_output_tokens: number | null;
+  refine_cost_usd: number | null;
 };
 
 export const api = {

@@ -1,8 +1,8 @@
 use crate::{
     audio::{duration_ms, encode_wav, LevelEvent, Recorder},
-    history::HistoryStore,
+    history::{CostInfo, HistoryStore},
     hotkey::HotkeyEvent,
-    inject,
+    inject, pricing,
     presets::Preset,
     refine::{Refine, RefineError},
     settings::Settings,
@@ -244,11 +244,32 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         };
         let raw_for_history = raw.clone();
         let preset_name = preset_opt.as_ref().map(|p| p.name.clone());
+        let mut cost = CostInfo {
+            audio_seconds: samples.len() as f32 / (sample_rate.max(1) as f32 * channels.max(1) as f32),
+            stt_cost_usd: 0.0,
+            refine_model: None,
+            refine_input_tokens: None,
+            refine_output_tokens: None,
+            refine_cost_usd: None,
+        };
+        cost.stt_cost_usd = pricing::whisper_cost_usd(cost.audio_seconds);
         let final_text = match preset_opt {
             Some(p) if !p.skip_refine => {
                 (self.on_event)(PipelineEvent::Refining);
                 match self.refine.refine(&p, &raw).await {
-                    Ok(t) => t,
+                    Ok(r) => {
+                        cost.refine_model = Some(r.model.clone());
+                        if let Some(u) = r.usage {
+                            cost.refine_input_tokens = Some(u.prompt_tokens);
+                            cost.refine_output_tokens = Some(u.completion_tokens);
+                            cost.refine_cost_usd = pricing::refine_cost_usd(
+                                &r.model,
+                                u.prompt_tokens,
+                                u.completion_tokens,
+                            );
+                        }
+                        r.text
+                    }
                     Err(RefineError::Auth) => {
                         tracing::warn!("refine: openrouter rejected key (401), pasting raw");
                         (self.on_event)(PipelineEvent::Error {
@@ -287,9 +308,18 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 return;
             }
         };
-        tracing::info!(text_len = final_text.len(), "process: pasting");
-        self.history
-            .append(raw_for_history, final_text.clone(), preset_name);
+        tracing::info!(
+            text_len = final_text.len(),
+            stt_usd = cost.stt_cost_usd,
+            refine_usd = ?cost.refine_cost_usd,
+            "process: pasting"
+        );
+        self.history.append(
+            raw_for_history,
+            final_text.clone(),
+            preset_name,
+            cost.clone(),
+        );
         if let Err(e) = inject::inject(&final_text, &mut cb, &mut ks).await {
             tracing::warn!(error = %e, "process: inject failed");
             (self.on_event)(PipelineEvent::Error {
