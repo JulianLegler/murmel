@@ -301,17 +301,27 @@ pub fn run() {
             ));
 
             // Esc-to-cancel: a second global hotkey toggles the pipeline cancel flag.
+            // Aborts an in-flight recording (drops buffer, no API call) or an
+            // in-flight transcribe/refine (skips the paste).
             let cancel_handle = pipeline.cancel_handle();
             let (esc_tx, mut esc_rx) = mpsc::unbounded_channel();
             let esc_binding = HotkeyBinding {
                 modifiers: vec![],
                 key: "Escape".into(),
             };
-            let esc_service = HotkeyService::start(&esc_binding, esc_tx).ok();
-            std::mem::forget(esc_service);
+            match HotkeyService::start(&esc_binding, esc_tx) {
+                Ok(svc) => {
+                    tracing::info!("esc cancel hotkey registered");
+                    std::mem::forget(svc);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "esc cancel hotkey registration failed");
+                }
+            }
             std::thread::spawn(move || {
                 while let Some(ev) = esc_rx.blocking_recv() {
                     if matches!(ev, crate::hotkey::HotkeyEvent::Pressed) {
+                        tracing::info!("esc pressed, requesting cancel");
                         cancel_handle.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }

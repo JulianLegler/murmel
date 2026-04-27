@@ -107,6 +107,15 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     }
                 }
                 _ = &mut timeout => {
+                    // Esc-cancel during recording: drop the buffer without sending.
+                    if current.is_some() && self.cancel.swap(false, Ordering::AcqRel) {
+                        if let Some((rec, _lvl_rx, _)) = current.take() {
+                            tracing::info!("recording cancelled by user");
+                            let _ = rec.stop();
+                            (self.on_event)(PipelineEvent::Done);
+                            continue;
+                        }
+                    }
                     if let Some((_, _, started)) = &current {
                         if started.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS) {
                             if let Some((rec, _lvl_rx, _)) = current.take() {
