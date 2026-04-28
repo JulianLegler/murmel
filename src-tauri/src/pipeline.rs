@@ -7,6 +7,7 @@ use crate::{
     realtime::{self, RealtimeEvent, RealtimeSession},
     refine::{Refine, RefineError, StreamItem},
     secrets::{SecretStore, KEY_OPENAI},
+    selection::{is_meaningful, SelectionProber},
     settings::{PasteMode, Settings},
     stt::{Stt, SttError},
 };
@@ -24,6 +25,7 @@ const UPLOAD_CHUNK_FLEX_SECS: u32 = 30;
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PipelineEvent {
+    SelectionDetected { chars: usize },
     Recording { level: f32 },
     Transcribing,
     Refining,
@@ -38,6 +40,7 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
     settings: Arc<Mutex<Settings>>,
     history: Arc<HistoryStore>,
     secrets: Arc<dyn SecretStore>,
+    selection_prober: Arc<dyn SelectionProber>,
     on_event: Arc<E>,
     cancel: Arc<AtomicBool>,
 }
@@ -62,6 +65,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         settings: Arc<Mutex<Settings>>,
         history: Arc<HistoryStore>,
         secrets: Arc<dyn SecretStore>,
+        selection_prober: Arc<dyn SelectionProber>,
         on_event: E,
     ) -> Self {
         Self {
@@ -70,6 +74,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             settings,
             history,
             secrets,
+            selection_prober,
             on_event: Arc::new(on_event),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -94,6 +99,65 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     last_toggle = Instant::now();
 
                     if current.is_none() {
+                        let prober = self.selection_prober.clone();
+                        let probe_join = tokio::task::spawn_blocking(move || {
+                            // First: cheap UIA probe.
+                            if let Some(sel) = prober.probe() {
+                                if is_meaningful(&sel) {
+                                    return Some(sel);
+                                }
+                            }
+                            // Fallback: clipboard Ctrl+C trick — works in
+                            // VS Code, Chrome, Electron apps where UIA fails.
+                            #[cfg(windows)]
+                            {
+                                match (
+                                    crate::inject::ArboardClipboard::new(),
+                                    crate::inject::EnigoKeystroke::new(),
+                                ) {
+                                    (Ok(mut cb), Ok(mut ks)) => {
+                                        if let Some(sel) = crate::selection::probe_via_clipboard(
+                                            &mut cb, &mut ks,
+                                        ) {
+                                            if is_meaningful(&sel) {
+                                                return Some(sel);
+                                            }
+                                        }
+                                    }
+                                    (cb, ks) => {
+                                        tracing::warn!(
+                                            cb_ok = cb.is_ok(),
+                                            ks_ok = ks.is_ok(),
+                                            "selection clipboard fallback init failed"
+                                        );
+                                    }
+                                }
+                            }
+                            None
+                        }).await;
+                        let probed = match probe_join {
+                            Ok(opt) => opt,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "selection probe panicked");
+                                None
+                            }
+                        };
+                        match probed.as_ref() {
+                            Some(sel) => {
+                                let chars = sel.text.chars().count();
+                                tracing::info!(
+                                    chars,
+                                    rect = ?sel.rect,
+                                    hwnd = sel.source_window,
+                                    "selection probe found text"
+                                );
+                                (self.on_event)(PipelineEvent::SelectionDetected { chars });
+                            }
+                            None => {
+                                tracing::info!("selection probe returned no meaningful selection (after clipboard fallback)");
+                            }
+                        }
+
                         let paste_mode = self.settings.lock().await.paste_mode;
                         let device = self.settings.lock().await.audio_device.clone();
                         match self.start_recording(paste_mode, device).await {

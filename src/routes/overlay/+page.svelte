@@ -4,6 +4,7 @@
   import { api, type Preset, type Settings } from "$lib/api";
 
   type Ev =
+    | { kind: "selection_detected"; chars: number }
     | { kind: "recording"; level: number }
     | { kind: "transcribing" }
     | { kind: "refining" }
@@ -16,6 +17,7 @@
   let level = $state(0);
   let visible = $state(true);
   let recording = $state(false);
+  let selectionChars = $state(0);
   let history = $state<number[]>(new Array(BAR_COUNT).fill(0));
   let presets = $state<Preset[]>([]);
   let activeId = $state<string | null>(null);
@@ -100,6 +102,7 @@
 
   let unlistenPreset: (() => void) | null = null;
   let unlistenPresetsChanged: (() => void) | null = null;
+  let unlistenSelection: (() => void) | null = null;
   onMount(async () => {
     console.log("[overlay] mount, registering pipeline listener");
     await loadPresets();
@@ -109,13 +112,30 @@
     unlistenPresetsChanged = await listen("presets_changed", () => {
       loadPresets();
     });
+    unlistenSelection = await listen<number>("selection_state", (e) => {
+      const n = e.payload;
+      selectionChars = n;
+      if (!recording) {
+        if (n > 0) {
+          show(`📝 Selected (${n})`);
+        } else if (status.startsWith("📝") || status === "Ready") {
+          show("Ready");
+        }
+      }
+    });
     unlisten = await listen<Ev>("pipeline", (e) => {
       console.log("[overlay] pipeline event", e.payload);
       const p = e.payload;
       switch (p.kind) {
+        case "selection_detected":
+          selectionChars = p.chars;
+          show(`📝 Selected (${p.chars})`);
+          break;
         case "recording":
           if (!recording) {
-            show("Recording…");
+            show(selectionChars > 0
+              ? `Recording (sel: ${selectionChars})…`
+              : "Recording…");
             recording = true;
             resetHistory();
           }
@@ -132,16 +152,19 @@
           break;
         case "done":
           recording = false;
+          selectionChars = 0;
           resetHistory();
           show("Done", 600);
           break;
         case "cancelled":
           recording = false;
+          selectionChars = 0;
           resetHistory();
           show("Cancelled", 1200);
           break;
         case "error":
           recording = false;
+          selectionChars = 0;
           resetHistory();
           show(`⚠ ${p.message}`, 3000);
           break;
@@ -154,6 +177,7 @@
     if (unlisten) unlisten();
     if (unlistenPreset) unlistenPreset();
     if (unlistenPresetsChanged) unlistenPresetsChanged();
+    if (unlistenSelection) unlistenSelection();
   });
 
   $effect(() => {

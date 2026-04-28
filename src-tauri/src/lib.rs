@@ -8,6 +8,7 @@ mod audio;
 mod inject;
 mod hotkey;
 mod history;
+mod selection;
 mod pipeline;
 mod pricing;
 mod realtime;
@@ -17,6 +18,7 @@ use crate::hotkey::HotkeyDispatcher;
 use crate::pipeline::{Pipeline, PipelineEvent};
 use crate::refine::{Refine, RefineConfig, RefineFallback};
 use crate::secrets::{KeyringStore, SecretStore, KEY_OPENAI, KEY_OPENROUTER};
+use crate::selection::SelectionProber;
 use crate::settings::{HotkeyBinding, Settings};
 use crate::stt::{Stt, SttConfig};
 use std::sync::Arc;
@@ -452,12 +454,49 @@ pub fn run() {
             };
 
             let recording_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let selection_prober: Arc<dyn SelectionProber> = {
+                #[cfg(windows)]
+                {
+                    Arc::new(crate::selection::WindowsSelectionProber::new())
+                }
+                #[cfg(not(windows))]
+                {
+                    Arc::new(crate::selection::NoopSelectionProber)
+                }
+            };
+
+            // Spawn a polling thread that runs the (cheap, UIA-only) probe every
+            // 500ms and emits a `selection_state` event whenever the detected
+            // char count changes. Lets the overlay show "Selected (N)" before
+            // the user even presses the hotkey. The clipboard fallback is NOT
+            // used here — that would constantly hijack the user's clipboard.
+            {
+                let prober_for_poll = selection_prober.clone();
+                let app_handle_poll = app_handle.clone();
+                std::thread::spawn(move || {
+                    let mut last: i64 = -1;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let chars = prober_for_poll
+                            .probe()
+                            .filter(crate::selection::is_meaningful)
+                            .map(|s| s.text.chars().count() as i64)
+                            .unwrap_or(0);
+                        if chars != last {
+                            last = chars;
+                            let _ = app_handle_poll.emit("selection_state", chars);
+                        }
+                    }
+                });
+            }
+
             let pipeline = Arc::new(Pipeline::new(
                 stt.clone(),
                 refine.clone(),
                 settings_arc.clone(),
                 history.clone(),
                 secrets.clone(),
+                selection_prober,
                 move |ev: PipelineEvent| {
                     use std::sync::atomic::Ordering;
                     match &ev {
@@ -475,6 +514,7 @@ pub fn run() {
                         | PipelineEvent::Error { .. } => {
                             recording_state.store(false, Ordering::Release);
                         }
+                        PipelineEvent::SelectionDetected { .. } => {}
                     }
                     let _ = app_handle.emit("pipeline", &ev);
                 },
