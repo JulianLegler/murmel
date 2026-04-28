@@ -7,12 +7,14 @@ mod refine;
 mod audio;
 mod inject;
 mod hotkey;
+mod selection;
 mod pipeline;
 
 use crate::hotkey::HotkeyService;
 use crate::pipeline::{Pipeline, PipelineEvent};
 use crate::refine::{Refine, RefineConfig};
 use crate::secrets::{KeyringStore, SecretStore, KEY_OPENAI, KEY_OPENROUTER};
+use crate::selection::SelectionProber;
 use crate::settings::{HotkeyBinding, Settings};
 use crate::stt::{Stt, SttConfig};
 use std::sync::Arc;
@@ -236,10 +238,22 @@ pub fn run() {
             };
             std::mem::forget(hk_service);
 
+            let selection_prober: Arc<dyn SelectionProber> = {
+                #[cfg(windows)]
+                {
+                    Arc::new(crate::selection::WindowsSelectionProber::new())
+                }
+                #[cfg(not(windows))]
+                {
+                    Arc::new(crate::selection::NoopSelectionProber)
+                }
+            };
+
             let pipeline = Arc::new(Pipeline::new(
                 stt.clone(),
                 refine.clone(),
                 settings_arc.clone(),
+                selection_prober,
                 move |ev: PipelineEvent| {
                     let _ = app_handle.emit("pipeline", &ev);
                 },

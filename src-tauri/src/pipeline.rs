@@ -4,6 +4,7 @@ use crate::{
     inject,
     presets::Preset,
     refine::{Refine, RefineError},
+    selection::{is_meaningful, SelectionProber},
     settings::Settings,
     stt::{Stt, SttError},
 };
@@ -28,6 +29,7 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
     stt: Arc<Stt>,
     refine: Arc<Refine>,
     settings: Arc<Mutex<Settings>>,
+    selection_prober: Arc<dyn SelectionProber>,
     on_event: Arc<E>,
     cancel: Arc<AtomicBool>,
 }
@@ -37,12 +39,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         stt: Arc<Stt>,
         refine: Arc<Refine>,
         settings: Arc<Mutex<Settings>>,
+        selection_prober: Arc<dyn SelectionProber>,
         on_event: E,
     ) -> Self {
         Self {
             stt,
             refine,
             settings,
+            selection_prober,
             on_event: Arc::new(on_event),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -74,6 +78,22 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     last_toggle = Instant::now();
 
                     if current.is_none() {
+                        let prober = self.selection_prober.clone();
+                        let probed = tokio::task::spawn_blocking(move || prober.probe()).await
+                            .ok()
+                            .flatten()
+                            .filter(is_meaningful);
+                        if let Some(sel) = probed {
+                            tracing::info!(
+                                chars = sel.text.chars().count(),
+                                rect = ?sel.rect,
+                                hwnd = sel.source_window,
+                                "selection probe found text (icon flow not yet wired)"
+                            );
+                            // Phase 1: log only. Recording proceeds so dictation
+                            // keeps working until the icon UI lands in Phase 2.
+                        }
+
                         let (lvl_tx, lvl_rx) = mpsc::unbounded_channel();
                         let device = self.settings.lock().await.audio_device.clone();
                         match Recorder::start(device.as_deref(), lvl_tx) {
