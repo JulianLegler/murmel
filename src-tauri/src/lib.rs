@@ -662,6 +662,10 @@ pub fn run() {
                     let ctx_store_for_task = context_store.clone();
                     let app_handle_for_task = app_handle.clone();
                     std::thread::spawn(move || {
+                        // enable_all() is load-bearing: the time driver powers
+                        // tokio::time::sleep for the 60 ms grace delay, and
+                        // the blocking pool (present on enabled runtimes) is
+                        // required for the spawn_blocking clipboard read.
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
@@ -690,6 +694,10 @@ pub fn run() {
                                     continue;
                                 }
                                 #[cfg(windows)]
+                                // SAFETY: GetForegroundWindow has no
+                                // preconditions and is safe to call from any
+                                // thread per MSDN; returns a valid-or-null
+                                // HWND.
                                 let hwnd = unsafe {
                                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as i64
                                 };
