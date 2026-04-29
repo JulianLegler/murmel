@@ -6,8 +6,8 @@
   type Ev =
     | { kind: "selection_detected"; chars: number }
     | { kind: "recording"; level: number }
-    | { kind: "transcribing" }
-    | { kind: "refining" }
+    | { kind: "transcribing"; estimated_secs: number }
+    | { kind: "refining"; estimated_secs: number }
     | { kind: "done" }
     | { kind: "cancelled" }
     | { kind: "error"; message: string };
@@ -19,6 +19,11 @@
   let recording = $state(false);
   let selectionChars = $state(0);
   let history = $state<number[]>(new Array(BAR_COUNT).fill(0));
+  let phase = $state<"idle" | "transcribing" | "refining">("idle");
+  let phaseStart = 0;
+  let phaseEst = 0;
+  let progress = $state(0);
+  let progressTimer: ReturnType<typeof setInterval> | null = null;
   let presets = $state<Preset[]>([]);
   let activeId = $state<string | null>(null);
   let menuOpen = $state(false);
@@ -89,6 +94,32 @@
   function resetHistory() {
     history = new Array(BAR_COUNT).fill(0);
   }
+
+  function startProgress(kind: "transcribing" | "refining", est: number) {
+    phase = kind;
+    phaseStart = performance.now();
+    phaseEst = Math.max(0.5, est);
+    progress = 0;
+    if (progressTimer) clearInterval(progressTimer);
+    progressTimer = setInterval(() => {
+      const elapsed = (performance.now() - phaseStart) / 1000;
+      const linear = elapsed / phaseEst;
+      // Asymptote at 95% so the bar never claims completion before the
+      // server actually responds. Past the estimate it slows toward 99%.
+      const eased =
+        linear < 1 ? linear * 0.9 : 0.9 + (1 - 1 / (1 + (linear - 1) * 2)) * 0.09;
+      progress = Math.min(0.99, eased);
+    }, 50);
+  }
+
+  function stopProgress() {
+    phase = "idle";
+    progress = 0;
+    if (progressTimer) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
+  }
   let hideTimeout: ReturnType<typeof setTimeout> | null = null;
   let unlisten: (() => void) | null = null;
 
@@ -152,27 +183,32 @@
         case "transcribing":
           recording = false;
           resetHistory();
+          startProgress("transcribing", p.estimated_secs);
           show("Transcribing…");
           break;
         case "refining":
+          startProgress("refining", p.estimated_secs);
           show("Refining…");
           break;
         case "done":
           recording = false;
           selectionChars = 0;
           resetHistory();
+          stopProgress();
           show("Done", 600);
           break;
         case "cancelled":
           recording = false;
           selectionChars = 0;
           resetHistory();
+          stopProgress();
           show("Cancelled", 1200);
           break;
         case "error":
           recording = false;
           selectionChars = 0;
           resetHistory();
+          stopProgress();
           show(`⚠ ${p.message}`, 3000);
           break;
       }
@@ -186,6 +222,7 @@
     if (unlistenPresetsChanged) unlistenPresetsChanged();
     if (unlistenSelection) unlistenSelection();
     if (resizeObserver) resizeObserver.disconnect();
+    if (progressTimer) clearInterval(progressTimer);
   });
 
   function reportWidth(w: number) {
@@ -240,6 +277,10 @@
         {#each history as h, i (i)}
           <div class="bar" style="height: {Math.max(8, h * 100)}%"></div>
         {/each}
+      </div>
+    {:else if phase !== "idle"}
+      <div class="progress" class:refine={phase === "refining"}>
+        <div class="progress-fill" style="width: {progress * 100}%"></div>
       </div>
     {/if}
     {#if selectionChars > 0 && !recording}
@@ -333,6 +374,22 @@
     border-radius: 2px;
     transition: height 80ms ease-out;
     min-height: 8%;
+  }
+  .progress {
+    width: 100px;
+    height: 6px;
+    background: rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #4aa8ff, #6bd0ff);
+    border-radius: 999px;
+    transition: width 120ms linear;
+  }
+  .progress.refine .progress-fill {
+    background: linear-gradient(90deg, #b070ff, #e07bff);
   }
   .preset-wrap {
     position: relative;

@@ -27,11 +27,29 @@ const UPLOAD_CHUNK_FLEX_SECS: u32 = 30;
 pub enum PipelineEvent {
     SelectionDetected { chars: usize },
     Recording { level: f32 },
-    Transcribing,
-    Refining,
+    Transcribing { estimated_secs: f32 },
+    Refining { estimated_secs: f32 },
     Done,
     Cancelled,
     Error { message: String },
+}
+
+/// Rough Whisper API turnaround estimate. Empirically the API runs at
+/// ~5–10× realtime for short clips with a couple of seconds of fixed
+/// overhead per request; chunked uploads pay the overhead per chunk.
+fn estimate_transcribe_secs(audio_secs: f32, chunks: usize) -> f32 {
+    let chunks = chunks.max(1) as f32;
+    let per_chunk_overhead = 1.5;
+    let realtime_factor = 0.18;
+    audio_secs * realtime_factor + chunks * per_chunk_overhead
+}
+
+/// Rough chat-completion turnaround estimate. Most refinements are short;
+/// the dominant factor is output token count which scales with input length.
+fn estimate_refine_secs(input_chars: usize) -> f32 {
+    let base = 1.0;
+    let per_char = 1.0 / 220.0;
+    base + input_chars as f32 * per_char
 }
 
 pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
@@ -387,12 +405,15 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
 
     async fn process(self: Arc<Self>, samples: Vec<i16>, sample_rate: u32, channels: u16) {
         tracing::info!(samples = samples.len(), "process: starting");
-        (self.on_event)(PipelineEvent::Transcribing);
         // Always downsample to 16 kHz mono before upload — Whisper internally
         // resamples there anyway, so it's lossless for accuracy and keeps the
         // file size predictable (1.92 MB/min).
         let mono = to_16k_mono(&samples, sample_rate, channels);
         let chunks = split_for_upload(&mono, 16_000, UPLOAD_CHUNK_SECS, UPLOAD_CHUNK_FLEX_SECS);
+        let audio_secs = mono.len() as f32 / 16_000.0;
+        (self.on_event)(PipelineEvent::Transcribing {
+            estimated_secs: estimate_transcribe_secs(audio_secs, chunks.len()),
+        });
         if chunks.len() > 1 {
             tracing::info!(
                 chunks = chunks.len(),
@@ -528,7 +549,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
 
         if should_stream {
             let preset = preset_opt.clone().unwrap();
-            (self.on_event)(PipelineEvent::Refining);
+            (self.on_event)(PipelineEvent::Refining {
+                estimated_secs: estimate_refine_secs(raw.len()),
+            });
             match self.refine.refine_stream(&preset, &raw).await {
                 Ok((model, mut rx)) => {
                     cost.refine_model = Some(model.clone());
@@ -617,7 +640,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         // Clipboard path (default).
         let final_text = match preset_opt {
             Some(p) if !p.skip_refine => {
-                (self.on_event)(PipelineEvent::Refining);
+                (self.on_event)(PipelineEvent::Refining {
+                    estimated_secs: estimate_refine_secs(raw.len()),
+                });
                 match self.refine.refine(&p, &raw).await {
                     Ok(r) => {
                         cost.refine_model = Some(r.model.clone());
@@ -688,7 +713,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             bytes_sent: raw.len() as u64,
             bytes_received: 0,
         };
-        (self.on_event)(PipelineEvent::Refining);
+        (self.on_event)(PipelineEvent::Refining {
+            estimated_secs: estimate_refine_secs(raw.len()),
+        });
         let final_text = match self.refine.refine(&preset, &raw).await {
             Ok(r) => {
                 cost.refine_model = Some(r.model.clone());

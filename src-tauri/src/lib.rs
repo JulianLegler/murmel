@@ -636,7 +636,7 @@ pub fn run() {
                             }
                             Some(true)
                         }
-                        PipelineEvent::Transcribing | PipelineEvent::Refining => {
+                        PipelineEvent::Transcribing { .. } | PipelineEvent::Refining { .. } => {
                             recording_state.store(false, Ordering::Release);
                             Some(true)
                         }
