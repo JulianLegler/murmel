@@ -6,6 +6,7 @@ mod stt;
 mod refine;
 mod audio;
 mod context;
+mod ctrlc_watch;
 mod inject;
 mod hotkey;
 mod history;
