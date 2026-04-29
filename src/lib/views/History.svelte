@@ -3,7 +3,7 @@
   import { api, type HistoryEntry } from "$lib/api";
 
   let entries = $state<HistoryEntry[]>([]);
-  let copiedId = $state<string | null>(null);
+  let copiedKey = $state<string | null>(null);
 
   async function load() {
     entries = await api.getHistory();
@@ -11,11 +11,19 @@
 
   onMount(load);
 
-  async function copy(id: string) {
-    await api.copyHistoryEntry(id);
-    copiedId = id;
+  async function copyText(id: string, variant: "final" | "raw", text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      console.warn("[history] clipboard write failed, falling back", e);
+      if (variant === "final") {
+        await api.copyHistoryEntry(id);
+      }
+    }
+    const key = `${id}:${variant}`;
+    copiedKey = key;
     setTimeout(() => {
-      if (copiedId === id) copiedId = null;
+      if (copiedKey === key) copiedKey = null;
     }, 1200);
   }
 
@@ -33,11 +41,6 @@
   function formatTime(unix: number): string {
     const d = new Date(unix * 1000);
     return d.toLocaleString();
-  }
-
-  function preview(text: string, max = 200): string {
-    if (text.length <= max) return text;
-    return text.slice(0, max) + "…";
   }
 
   function formatCost(usd: number): string {
@@ -122,17 +125,29 @@
           {/if}
           <span class="cost" title={tooltipFor(e)}>{formatCost(entryTotal(e))}</span>
         </div>
-        <div class="text">{preview(e.final_text)}</div>
-        {#if e.raw !== e.final_text}
-          <details>
-            <summary>raw transcript</summary>
-            <div class="raw">{preview(e.raw)}</div>
-          </details>
+        <div class="block">
+          <div class="block-head">
+            <span class="label">Final</span>
+            <button class="copy-btn" onclick={() => copyText(e.id, "final", e.final_text)}>
+              {copiedKey === `${e.id}:final` ? "Copied!" : "Copy"}
+            </button>
+          </div>
+          <div class="text">{e.final_text}</div>
+        </div>
+        {#if e.raw}
+          <div class="block">
+            <div class="block-head">
+              <span class="label">
+                Raw transcript{e.raw === e.final_text ? " (same as final)" : ""}
+              </span>
+              <button class="copy-btn" onclick={() => copyText(e.id, "raw", e.raw)}>
+                {copiedKey === `${e.id}:raw` ? "Copied!" : "Copy"}
+              </button>
+            </div>
+            <div class="raw">{e.raw}</div>
+          </div>
         {/if}
         <div class="actions">
-          <button onclick={() => copy(e.id)}>
-            {copiedId === e.id ? "Copied!" : "Copy"}
-          </button>
           <button class="danger" onclick={() => remove(e.id)}>Delete</button>
         </div>
       </li>
@@ -207,24 +222,37 @@
     border-radius: 999px;
     font-variant-numeric: tabular-nums;
   }
+  .block {
+    margin-top: 6px;
+  }
+  .block-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 2px;
+  }
+  .label {
+    font-size: 11px;
+    color: #888;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .copy-btn {
+    margin-left: auto;
+    padding: 2px 8px;
+    font-size: 11px;
+  }
   .text {
     font-size: 13px;
     white-space: pre-wrap;
     word-break: break-word;
   }
-  details {
-    margin-top: 6px;
-    font-size: 12px;
-  }
-  summary {
-    cursor: pointer;
-    color: #888;
-  }
   .raw {
-    margin-top: 4px;
     color: #555;
     font-style: italic;
     white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 12px;
   }
   .actions {
     margin-top: 6px;
