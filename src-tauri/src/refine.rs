@@ -262,25 +262,41 @@ impl Refine {
         raw_text: &str,
     ) -> Result<(String, tokio::sync::mpsc::UnboundedReceiver<Result<StreamItem, RefineError>>), RefineError>
     {
+        self.refine_stream_with_context(preset, raw_text, None).await
+    }
+
+    pub async fn refine_stream_with_context(
+        &self,
+        preset: &Preset,
+        raw_text: &str,
+        context: Option<&str>,
+    ) -> Result<(String, tokio::sync::mpsc::UnboundedReceiver<Result<StreamItem, RefineError>>), RefineError>
+    {
         let (base_url, model, key) = self.resolve_provider(preset)?;
         let url = format!("{}/v1/chat/completions", base_url);
+
+        let ctx_message = context.and_then(|c| {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(build_refine_context_message(trimmed))
+            }
+        });
+
+        let mut messages = Vec::with_capacity(3);
+        messages.push(Msg { role: "system", content: &preset.system_prompt });
+        if let Some(m) = &ctx_message {
+            messages.push(Msg { role: "system", content: m.as_str() });
+        }
+        messages.push(Msg { role: "user", content: raw_text });
+
         let body = ChatReq {
             model: &model,
-            messages: vec![
-                Msg {
-                    role: "system",
-                    content: &preset.system_prompt,
-                },
-                Msg {
-                    role: "user",
-                    content: raw_text,
-                },
-            ],
+            messages,
             temperature: 0.2,
             stream: Some(true),
-            stream_options: Some(StreamOptions {
-                include_usage: true,
-            }),
+            stream_options: Some(StreamOptions { include_usage: true }),
         };
         let resp = self
             .client
@@ -304,7 +320,6 @@ impl Refine {
                 match resp.chunk().await {
                     Ok(Some(bytes)) => {
                         buffer.push_str(&String::from_utf8_lossy(&bytes));
-                        // SSE events are separated by \n\n
                         while let Some(idx) = buffer.find("\n\n") {
                             let event: String = buffer.drain(..idx + 2).collect();
                             for line in event.lines() {
@@ -475,6 +490,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.text, "refined");
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn refine_stream_with_context_inserts_second_system_message() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/chat/completions")
+            .match_body(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::Regex(r#""role":"system","content":"Clean it.""#.into()),
+                mockito::Matcher::Regex(
+                    r#""role":"system","content":"Kontext, auf den sich der Nutzer"#.into(),
+                ),
+                mockito::Matcher::Regex(r#""stream":true"#.into()),
+            ]))
+            .with_status(200)
+            .with_body("data: [DONE]\n\n")
+            .expect(1)
+            .create_async()
+            .await;
+        // Streaming requires a LocalSet because refine_stream uses spawn_local.
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let _ = Refine::new(cfg(s.url()))
+                    .refine_stream_with_context(&preset(), "hello", Some("Tom"))
+                    .await
+                    .unwrap();
+            })
+            .await;
         m.assert_async().await;
     }
 
