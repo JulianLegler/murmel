@@ -481,11 +481,19 @@ mod tests {
     #[tokio::test]
     async fn refine_without_context_uses_two_messages() {
         let mut s = Server::new_async().await;
+        // match_request gives us the full body so we can assert BOTH presence
+        // of the preset system message AND absence of the Kontext system
+        // message — guards against a regression where None silently inserts it.
         let m = s
             .mock("POST", "/v1/chat/completions")
-            // The body should NOT contain a second system message with the
-            // German Kontext prefix.
-            .match_body(mockito::Matcher::Regex(r#""role":"system","content":"Clean it.""#.into()))
+            .match_request(|req| {
+                req.utf8_lossy_body()
+                    .map(|b| {
+                        b.contains(r#""role":"system","content":"Clean it.""#)
+                            && !b.contains("Kontext, auf den sich der Nutzer")
+                    })
+                    .unwrap_or(false)
+            })
             .with_status(200)
             .with_body(r#"{"choices":[{"message":{"content":"refined"}}]}"#)
             .expect(1)
