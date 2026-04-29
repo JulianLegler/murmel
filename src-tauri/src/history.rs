@@ -31,6 +31,10 @@ pub struct HistoryEntry {
     pub bytes_sent: u64,
     #[serde(default)]
     pub bytes_received: u64,
+    #[serde(default)]
+    pub context_used: bool,
+    #[serde(default)]
+    pub context_chars: u32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -44,6 +48,8 @@ pub struct CostInfo {
     pub refine_cost_usd: Option<f32>,
     pub bytes_sent: u64,
     pub bytes_received: u64,
+    pub context_used: bool,
+    pub context_chars: u32,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -93,6 +99,8 @@ impl HistoryStore {
             refine_cost_usd: cost.refine_cost_usd,
             bytes_sent: cost.bytes_sent,
             bytes_received: cost.bytes_received,
+            context_used: cost.context_used,
+            context_chars: cost.context_chars,
         };
         let mut inner = self.inner.lock().unwrap();
         inner.entries.push(entry);

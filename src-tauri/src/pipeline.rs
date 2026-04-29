@@ -376,6 +376,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 refine_cost_usd: None,
                 bytes_sent: live.bytes_sent.load(Ordering::Acquire),
                 bytes_received: live.bytes_received.load(Ordering::Acquire),
+                context_used: false,
+                context_chars: 0,
             };
             self.history.append(typed.clone(), typed.clone(), None, cost);
             tracing::info!(text_len = typed.len(), "live: done");
@@ -536,6 +538,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_cost_usd: None,
             bytes_sent: wav_bytes,
             bytes_received: total_bytes_received,
+            context_used: false,
+            context_chars: 0,
         };
         cost.stt_cost_usd =
             pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds, &raw);
@@ -712,6 +716,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_cost_usd: None,
             bytes_sent: raw.len() as u64,
             bytes_received: 0,
+            context_used: false,
+            context_chars: 0,
         };
         (self.on_event)(PipelineEvent::Refining {
             estimated_secs: estimate_refine_secs(raw.len()),

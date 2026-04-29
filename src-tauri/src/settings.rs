@@ -52,7 +52,13 @@ pub struct Settings {
     pub verbose_logging: bool,
     #[serde(default)]
     pub paste_mode: PasteMode,
+    #[serde(default = "default_context_capture_enabled")]
+    pub context_capture_enabled: bool,
     pub presets: crate::presets::PresetStore,
+}
+
+fn default_context_capture_enabled() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -73,6 +79,7 @@ impl Default for Settings {
             auto_start: false,
             verbose_logging: false,
             paste_mode: PasteMode::default(),
+            context_capture_enabled: true,
             presets,
         }
     }
