@@ -263,12 +263,16 @@ mod tests {
     #[tokio::test]
     async fn prompt_omitted_when_none() {
         let mut s = Server::new_async().await;
-        // If a prompt field were sent we'd have a `name="prompt"` substring.
+        // match_request gives us the full Request so we can assert the body
+        // does NOT contain a `name="prompt"` part — guards against a regression
+        // where `None` silently forwards an empty or stale prompt.
         let m = s
             .mock("POST", "/v1/audio/transcriptions")
-            .match_body(mockito::Matcher::AllOf(vec![mockito::Matcher::Regex(
-                r#"name="model""#.into(),
-            )]))
+            .match_request(|req| {
+                req.utf8_lossy_body()
+                    .map(|b| !b.contains(r#"name="prompt""#))
+                    .unwrap_or(false)
+            })
             .with_status(200)
             .with_body(r#"{"text":"hi"}"#)
             .expect(1)
