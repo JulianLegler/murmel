@@ -182,6 +182,7 @@ async fn set_active_preset(
 }
 
 const OVERLAY_W: f64 = 340.0;
+const OVERLAY_W_MAX: f64 = 1200.0;
 const OVERLAY_FULL_H: f64 = 240.0;
 const OVERLAY_PILL_H: f64 = 50.0;
 const OVERLAY_BOTTOM_GAP: f64 = 40.0;
@@ -239,6 +240,66 @@ fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
 #[tauri::command]
 async fn set_overlay_expanded(expanded: bool) -> Result<(), String> {
     OVERLAY_EXPANDED.store(expanded, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Resize the overlay window so the pill (centered inside it) fits without
+/// being clipped. Called from the overlay frontend whenever the pill's
+/// rendered width changes. Width is in CSS pixels (logical).
+#[tauri::command]
+async fn set_overlay_width(app: tauri::AppHandle, width: f64) -> Result<(), String> {
+    let Some(overlay) = app.get_webview_window("overlay") else {
+        return Ok(());
+    };
+    let scale = overlay.scale_factor().unwrap_or(1.0);
+    let target_logical = width.clamp(OVERLAY_W, OVERLAY_W_MAX);
+    let target_phys = (target_logical * scale).round() as i32;
+
+    let cur_pos = overlay
+        .outer_position()
+        .map_err(|e| format!("outer_position: {e}"))?;
+    let cur_size = overlay
+        .outer_size()
+        .map_err(|e| format!("outer_size: {e}"))?;
+    if (cur_size.width as i32 - target_phys).abs() < 2 {
+        return Ok(());
+    }
+    // Keep the pill horizontally centered: shift x so the center stays put.
+    let dx = (cur_size.width as i32 - target_phys) / 2;
+    let new_x = cur_pos.x + dx;
+    let new_y = cur_pos.y;
+    let new_h = cur_size.height as i32;
+
+    #[cfg(windows)]
+    {
+        // SetWindowPos sets both size and position atomically, avoiding the
+        // one-frame glitch the documented Tauri pair shows.
+        if let Ok(hwnd) = overlay.hwnd() {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER,
+            };
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(hwnd.0),
+                    HWND_TOP,
+                    new_x,
+                    new_y,
+                    target_phys,
+                    new_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    overlay
+        .set_size(tauri::PhysicalSize::new(target_phys as u32, new_h as u32))
+        .map_err(|e| format!("set_size: {e}"))?;
+    overlay
+        .set_position(tauri::PhysicalPosition::new(new_x, new_y))
+        .map_err(|e| format!("set_position: {e}"))?;
     Ok(())
 }
 
@@ -356,7 +417,8 @@ pub fn run() {
             copy_history_entry,
             delete_history_entry,
             clear_history,
-            set_overlay_expanded
+            set_overlay_expanded,
+            set_overlay_width
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();

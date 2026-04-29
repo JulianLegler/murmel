@@ -23,6 +23,13 @@
   let activeId = $state<string | null>(null);
   let menuOpen = $state(false);
   let settingsRef = $state<Settings | null>(null);
+  let pillEl = $state<HTMLDivElement | null>(null);
+  // Margin around the pill so the window has a few pixels of slack on each
+  // side for the drop shadow / glow.
+  const PILL_PADDING = 24;
+  let lastReportedWidth = 0;
+  let resizeObserver: ResizeObserver | null = null;
+  let menuEl = $state<HTMLDivElement | null>(null);
 
   async function loadPresets() {
     try {
@@ -178,6 +185,31 @@
     if (unlistenPreset) unlistenPreset();
     if (unlistenPresetsChanged) unlistenPresetsChanged();
     if (unlistenSelection) unlistenSelection();
+    if (resizeObserver) resizeObserver.disconnect();
+  });
+
+  function reportWidth(w: number) {
+    const target = Math.ceil(w + PILL_PADDING * 2);
+    if (Math.abs(target - lastReportedWidth) < 2) return;
+    lastReportedWidth = target;
+    api.setOverlayWidth(target).catch((e) => {
+      console.warn("[overlay] setOverlayWidth failed", e);
+    });
+  }
+
+  // Track widest of pill + (optional) open dropdown menu so the host window
+  // grows to fit either. ResizeObserver fires after layout, so the value
+  // reflects actual rendered width including dynamic content.
+  $effect(() => {
+    if (!pillEl) return;
+    if (resizeObserver) resizeObserver.disconnect();
+    resizeObserver = new ResizeObserver(() => {
+      const pillW = pillEl?.offsetWidth ?? 0;
+      const menuW = menuEl?.offsetWidth ?? 0;
+      reportWidth(Math.max(pillW, menuW));
+    });
+    resizeObserver.observe(pillEl);
+    if (menuEl) resizeObserver.observe(menuEl);
   });
 
   $effect(() => {
@@ -200,7 +232,7 @@
 </script>
 
 {#if visible}
-  <div class="pill" class:recording>
+  <div class="pill" class:recording bind:this={pillEl}>
     <div class="dot"></div>
     <span class="status">{status}</span>
     {#if recording}
@@ -230,7 +262,7 @@
         {activeName} <span class="caret">▾</span>
       </button>
       {#if menuOpen}
-        <div class="menu">
+        <div class="menu" bind:this={menuEl}>
           {#each presets as p (p.id)}
             <button
               class="menu-item"
