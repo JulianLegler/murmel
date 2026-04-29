@@ -75,9 +75,11 @@ mod windows_impl {
             tx: UnboundedSender<CtrlCEvent>,
             recording_flag: Arc<AtomicBool>,
         ) -> std::io::Result<Self> {
-            // Install the shared state. If start() is called twice the second
-            // call replaces the state; we only support one watcher per
-            // process, so this is fine.
+            // Install the shared state. Calling start() while another watcher is
+            // still alive would replace the state mid-flight (the old hook thread
+            // would observe the new tx). Callers MUST drop any prior CtrlCWatch
+            // before calling start() again. We do not enforce this invariant in
+            // code (single-watcher use is the only supported pattern in lib.rs).
             let new_state = HookState {
                 tx,
                 recording_flag,
@@ -93,14 +95,19 @@ mod windows_impl {
 
             let thread_id = Arc::new(AtomicU32::new(0));
             let thread_id_for_thread = thread_id.clone();
+            let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let ready_for_thread = ready.clone();
             let join = std::thread::Builder::new()
                 .name("ctrlc-watch".into())
                 .spawn(move || {
+                    // SAFETY: SetWindowsHookExW + GetMessageW + UnhookWindowsHookEx must run on the
+                    // same thread; this thread owns the hook for its full lifetime.
                     unsafe {
                         let h_module = match GetModuleHandleW(None) {
                             Ok(h) => h,
                             Err(e) => {
                                 tracing::warn!(error = ?e, "ctrlc_watch: GetModuleHandleW failed");
+                                ready_for_thread.wait();
                                 return;
                             }
                         };
@@ -113,11 +120,13 @@ mod windows_impl {
                             Ok(h) => h,
                             Err(e) => {
                                 tracing::warn!(error = ?e, "ctrlc_watch: SetWindowsHookExW failed");
+                                ready_for_thread.wait();
                                 return;
                             }
                         };
                         thread_id_for_thread
                             .store(get_current_thread_id(), Ordering::Release);
+                        ready_for_thread.wait();
 
                         let mut msg = MSG::default();
                         loop {
@@ -131,6 +140,7 @@ mod windows_impl {
                         let _ = UnhookWindowsHookEx(hook);
                     }
                 })?;
+            ready.wait();
             Ok(Self {
                 thread_id,
                 join: Some(join),
@@ -142,6 +152,8 @@ mod windows_impl {
         fn drop(&mut self) {
             let tid = self.thread_id.load(Ordering::Acquire);
             if tid != 0 {
+                // SAFETY: tid was written by the hook thread before it entered GetMessageW
+                // (synchronised via the start() barrier). WM_QUIT touches no window handles.
                 unsafe {
                     let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
@@ -153,6 +165,7 @@ mod windows_impl {
     }
 
     fn get_current_thread_id() -> u32 {
+        // SAFETY: GetCurrentThreadId is FFI-safe; reads thread-local state and never fails.
         unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
     }
 
@@ -160,6 +173,8 @@ mod windows_impl {
         if code < 0 {
             return CallNextHookEx(None, code, wparam, lparam);
         }
+        // SAFETY: For WH_KEYBOARD_LL, lparam is always a valid pointer to a KBDLLHOOKSTRUCT
+        // for the duration of this callback, per MSDN.
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let injected = (info.flags.0 & LLKHF_INJECTED.0) != 0;
         let msg = wparam.0 as u32;
@@ -178,6 +193,10 @@ mod windows_impl {
             return CallNextHookEx(None, code, wparam, lparam);
         }
         if let Some(state_lock) = HOOK_STATE.get() {
+            // try_lock to stay non-blocking — the OS enforces a 300 ms timeout on
+            // this callback. The only contention point is start() updating
+            // HOOK_STATE, which takes microseconds. A skipped keystroke just means
+            // the user gets one normal Ctrl+C without the watcher noticing.
             if let Ok(mut state) = state_lock.try_lock() {
                 let now = Instant::now();
                 if let Some(last_c) = state.last_c_at {
@@ -191,6 +210,8 @@ mod windows_impl {
                     if let Some(prev) = state.last_ctrlc_at {
                         if now.duration_since(prev) <= DOUBLE_TAP_WINDOW {
                             let _ = state.tx.send(CtrlCEvent::DoubleTap);
+                            // Reset so a third tap within the window starts a new "first tap"
+                            // instead of immediately firing again.
                             state.last_ctrlc_at = None;
                             return CallNextHookEx(None, code, wparam, lparam);
                         }
