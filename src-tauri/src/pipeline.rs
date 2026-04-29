@@ -100,63 +100,40 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
 
                     if current.is_none() {
                         let prober = self.selection_prober.clone();
-                        let probe_join = tokio::task::spawn_blocking(move || {
-                            // First: cheap UIA probe.
-                            if let Some(sel) = prober.probe() {
-                                if is_meaningful(&sel) {
-                                    return Some(sel);
-                                }
-                            }
-                            // Fallback: clipboard Ctrl+C trick — works in
-                            // VS Code, Chrome, Electron apps where UIA fails.
-                            #[cfg(windows)]
-                            {
-                                match (
-                                    crate::inject::ArboardClipboard::new(),
-                                    crate::inject::EnigoKeystroke::new(),
-                                ) {
-                                    (Ok(mut cb), Ok(mut ks)) => {
-                                        if let Some(sel) = crate::selection::probe_via_clipboard(
-                                            &mut cb, &mut ks,
-                                        ) {
-                                            if is_meaningful(&sel) {
-                                                return Some(sel);
-                                            }
-                                        }
-                                    }
-                                    (cb, ks) => {
-                                        tracing::warn!(
-                                            cb_ok = cb.is_ok(),
-                                            ks_ok = ks.is_ok(),
-                                            "selection clipboard fallback init failed"
-                                        );
-                                    }
-                                }
-                            }
-                            None
+                        // Only the UIA probe gates the refactor trigger — it
+                        // reliably distinguishes "user highlighted text" from
+                        // "no selection". The clipboard fallback (Ctrl+C) is
+                        // unreliable here because apps like VS Code copy the
+                        // current line on Ctrl+C with no selection, which
+                        // would falsely trigger refinement.
+                        let uia_join = tokio::task::spawn_blocking(move || {
+                            prober.probe().filter(is_meaningful)
                         }).await;
-                        let probed = match probe_join {
+                        let uia_sel = match uia_join {
                             Ok(opt) => opt,
                             Err(e) => {
                                 tracing::warn!(error = %e, "selection probe panicked");
                                 None
                             }
                         };
-                        match probed.as_ref() {
-                            Some(sel) => {
-                                let chars = sel.text.chars().count();
-                                tracing::info!(
-                                    chars,
-                                    rect = ?sel.rect,
-                                    hwnd = sel.source_window,
-                                    "selection probe found text"
-                                );
-                                (self.on_event)(PipelineEvent::SelectionDetected { chars });
-                            }
-                            None => {
-                                tracing::info!("selection probe returned no meaningful selection (after clipboard fallback)");
-                            }
+
+                        if let Some(sel) = uia_sel {
+                            let chars = sel.text.chars().count();
+                            tracing::info!(
+                                chars,
+                                rect = ?sel.rect,
+                                hwnd = sel.source_window,
+                                "UIA selection found — refactoring"
+                            );
+                            (self.on_event)(PipelineEvent::SelectionDetected { chars });
+                            let me = self.clone();
+                            let text = sel.text;
+                            tokio::task::spawn_local(async move {
+                                me.refine_selection(text).await;
+                            });
+                            continue;
                         }
+                        tracing::info!("UIA found no selection — starting recording");
 
                         let paste_mode = self.settings.lock().await.paste_mode;
                         let device = self.settings.lock().await.audio_device.clone();
@@ -680,6 +657,74 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         }
         self.clipboard_paste(raw_for_history, final_text, preset_name, cost)
             .await;
+    }
+
+    /// Refine selected text directly — bypasses recording. Triggered when the
+    /// hotkey is pressed while text is highlighted in the foreground app.
+    async fn refine_selection(self: Arc<Self>, raw: String) {
+        let preset_opt: Option<Preset> = {
+            let s = self.settings.lock().await;
+            s.presets.active().cloned()
+        };
+        let preset = match preset_opt {
+            Some(p) if !p.skip_refine && !p.system_prompt.is_empty() => p,
+            _ => {
+                tracing::info!("refine_selection: no active refine preset, ignoring");
+                (self.on_event)(PipelineEvent::Error {
+                    message: "Active preset has no refine prompt".into(),
+                });
+                return;
+            }
+        };
+        let preset_name = Some(preset.name.clone());
+        let mut cost = CostInfo {
+            audio_seconds: 0.0,
+            stt_cost_usd: 0.0,
+            stt_model: None,
+            refine_model: None,
+            refine_input_tokens: None,
+            refine_output_tokens: None,
+            refine_cost_usd: None,
+            bytes_sent: raw.len() as u64,
+            bytes_received: 0,
+        };
+        (self.on_event)(PipelineEvent::Refining);
+        let final_text = match self.refine.refine(&preset, &raw).await {
+            Ok(r) => {
+                cost.refine_model = Some(r.model.clone());
+                cost.bytes_received += r.text.len() as u64;
+                if let Some(u) = r.usage {
+                    cost.refine_input_tokens = Some(u.prompt_tokens);
+                    cost.refine_output_tokens = Some(u.completion_tokens);
+                    cost.refine_cost_usd = pricing::refine_cost_usd(
+                        &r.model,
+                        u.prompt_tokens,
+                        u.completion_tokens,
+                    );
+                }
+                r.text
+            }
+            Err(RefineError::Auth) => {
+                (self.on_event)(PipelineEvent::Error {
+                    message: "Invalid refine API key".into(),
+                });
+                return;
+            }
+            Err(RefineError::MissingKey) => {
+                (self.on_event)(PipelineEvent::Error {
+                    message: "Set your OpenRouter/OpenAI key in Settings".into(),
+                });
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "refine_selection: refine failed");
+                (self.on_event)(PipelineEvent::Error {
+                    message: format!("refine: {e}"),
+                });
+                return;
+            }
+        };
+        self.clipboard_paste(raw, final_text, preset_name, cost).await;
     }
 
     async fn clipboard_paste(

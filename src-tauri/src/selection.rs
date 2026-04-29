@@ -33,6 +33,7 @@ pub trait SelectionProber: Send + Sync {
 /// expose UIAutomation TextPattern (VS Code, Chromium-based browsers,
 /// Electron). Synchronous; runs on the caller's thread.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn probe_via_clipboard(
     clipboard: &mut dyn crate::inject::Clipboard,
     keystroke: &mut dyn crate::inject::Keystroke,

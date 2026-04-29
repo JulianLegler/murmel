@@ -210,7 +210,9 @@
         {/each}
       </div>
     {/if}
-    {#if settingsRef}
+    {#if selectionChars > 0 && !recording}
+      <span class="hint">Press shortcut to refactor</span>
+    {:else if settingsRef}
       <button
         class="mode-btn"
         title="Paste mode (click to cycle)"
@@ -322,6 +324,12 @@
   .mode-btn:hover {
     background: rgba(255, 255, 255, 0.16);
     color: #fff;
+  }
+  .hint {
+    font-size: 12px;
+    color: #bbb;
+    white-space: nowrap;
+    font-style: italic;
   }
   .caret {
     font-size: 10px;
