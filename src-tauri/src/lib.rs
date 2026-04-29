@@ -5,6 +5,7 @@ mod secrets;
 mod stt;
 mod refine;
 mod audio;
+mod context;
 mod inject;
 mod hotkey;
 mod history;
