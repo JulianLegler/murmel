@@ -20,6 +20,7 @@ pub enum HotkeyEvent {
 pub struct HotkeyDispatcher {
     mgr: GlobalHotKeyManager,
     routes: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<HotkeyEvent>>>>,
+    handles: Mutex<HashMap<u32, HotKey>>,
 }
 
 impl HotkeyDispatcher {
@@ -47,13 +48,24 @@ impl HotkeyDispatcher {
                 }
             }
         });
-        Ok(Self { mgr, routes })
+        Ok(Self {
+            mgr,
+            routes,
+            handles: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn register(
         &self,
         binding: &HotkeyBinding,
     ) -> anyhow::Result<mpsc::UnboundedReceiver<HotkeyEvent>> {
+        Ok(self.register_with_id(binding)?.1)
+    }
+
+    pub fn register_with_id(
+        &self,
+        binding: &HotkeyBinding,
+    ) -> anyhow::Result<(u32, mpsc::UnboundedReceiver<HotkeyEvent>)> {
         let mods = parse_modifiers(&binding.modifiers)?;
         let code = parse_code(&binding.key)?;
         let modifiers_opt = if mods.is_empty() { None } else { Some(mods) };
@@ -62,8 +74,17 @@ impl HotkeyDispatcher {
         let id = hk.id();
         let (tx, rx) = mpsc::unbounded_channel();
         self.routes.lock().unwrap().insert(id, tx);
-        std::mem::forget(hk);
-        Ok(rx)
+        self.handles.lock().unwrap().insert(id, hk);
+        Ok((id, rx))
+    }
+
+    pub fn unregister(&self, id: u32) -> anyhow::Result<()> {
+        let hk = self.handles.lock().unwrap().remove(&id);
+        if let Some(hk) = hk {
+            self.mgr.unregister(hk)?;
+        }
+        self.routes.lock().unwrap().remove(&id);
+        Ok(())
     }
 }
 

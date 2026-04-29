@@ -27,6 +27,64 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::{mpsc, Mutex};
 
+/// `HotkeyDispatcher` holds an HWND (`*mut c_void`) and is therefore
+/// `!Send`. The Win32 hotkey message loop runs on the Tauri main thread,
+/// which is where the dispatcher was created and where its `register` /
+/// `unregister` calls *must* be issued. We promise via convention to only
+/// touch this from inside `app_handle.run_on_main_thread`.
+struct DispatcherCell(HotkeyDispatcher);
+unsafe impl Send for DispatcherCell {}
+unsafe impl Sync for DispatcherCell {}
+
+/// Toggles the Esc-cancel global hotkey on/off. **Must** be invoked on the
+/// Tauri main thread (the thread that owns the dispatcher's HWND) — call
+/// via `app_handle.run_on_main_thread` from anywhere else.
+fn apply_esc_state(
+    dispatcher: &Arc<std::sync::Mutex<DispatcherCell>>,
+    esc_state: &Arc<std::sync::Mutex<Option<u32>>>,
+    cancel_slot: &Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>>,
+    want_active: bool,
+) {
+    let mut slot = esc_state.lock().unwrap();
+    if want_active {
+        if slot.is_some() {
+            return;
+        }
+        let binding = HotkeyBinding {
+            modifiers: vec![],
+            key: "Escape".into(),
+        };
+        let d = dispatcher.lock().unwrap();
+        match d.0.register_with_id(&binding) {
+            Ok((id, mut rx)) => {
+                *slot = Some(id);
+                let cs = cancel_slot.clone();
+                std::thread::spawn(move || {
+                    while let Some(ev) = rx.blocking_recv() {
+                        if matches!(ev, crate::hotkey::HotkeyEvent::Pressed) {
+                            if let Some(c) = cs.get() {
+                                tracing::info!("esc pressed, requesting cancel");
+                                c.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    }
+                });
+                tracing::info!(id, "esc cancel hotkey registered");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "esc cancel hotkey registration failed");
+            }
+        }
+    } else if let Some(id) = slot.take() {
+        let d = dispatcher.lock().unwrap();
+        if let Err(e) = d.0.unregister(id) {
+            tracing::warn!(error = %e, "esc unregister failed");
+        } else {
+            tracing::info!(id, "esc cancel hotkey released");
+        }
+    }
+}
+
 pub struct AppState {
     pub settings: Arc<Mutex<Settings>>,
     pub secrets: Arc<dyn SecretStore>,
@@ -452,6 +510,12 @@ pub fn run() {
                     None
                 }
             };
+            let dispatcher: Arc<std::sync::Mutex<DispatcherCell>> =
+                Arc::new(std::sync::Mutex::new(DispatcherCell(dispatcher)));
+            let esc_state: Arc<std::sync::Mutex<Option<u32>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let cancel_slot: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>> =
+                Arc::new(std::sync::OnceLock::new());
 
             let recording_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let selection_prober: Arc<dyn SelectionProber> = {
@@ -490,6 +554,9 @@ pub fn run() {
                 });
             }
 
+            let dispatcher_for_cb = dispatcher.clone();
+            let esc_state_for_cb = esc_state.clone();
+            let cancel_slot_for_cb = cancel_slot.clone();
             let pipeline = Arc::new(Pipeline::new(
                 stt.clone(),
                 refine.clone(),
@@ -499,52 +566,38 @@ pub fn run() {
                 selection_prober,
                 move |ev: PipelineEvent| {
                     use std::sync::atomic::Ordering;
-                    match &ev {
+                    let want_esc = match &ev {
                         PipelineEvent::Recording { .. } => {
-                            // Only reposition on the false -> true transition;
-                            // the 30 Hz level updates must not move the window.
-                            if !recording_state.swap(true, Ordering::AcqRel) {
+                            let was = recording_state.swap(true, Ordering::AcqRel);
+                            if !was {
                                 reposition_overlay_to_cursor(&app_handle);
                             }
+                            Some(true)
                         }
-                        PipelineEvent::Transcribing
-                        | PipelineEvent::Refining
-                        | PipelineEvent::Done
+                        PipelineEvent::Transcribing | PipelineEvent::Refining => {
+                            recording_state.store(false, Ordering::Release);
+                            Some(true)
+                        }
+                        PipelineEvent::Done
                         | PipelineEvent::Cancelled
                         | PipelineEvent::Error { .. } => {
                             recording_state.store(false, Ordering::Release);
+                            Some(false)
                         }
-                        PipelineEvent::SelectionDetected { .. } => {}
+                        PipelineEvent::SelectionDetected { .. } => None,
+                    };
+                    if let Some(want) = want_esc {
+                        let dispatcher = dispatcher_for_cb.clone();
+                        let esc_state = esc_state_for_cb.clone();
+                        let cancel_slot = cancel_slot_for_cb.clone();
+                        let _ = app_handle.run_on_main_thread(move || {
+                            apply_esc_state(&dispatcher, &esc_state, &cancel_slot, want);
+                        });
                     }
                     let _ = app_handle.emit("pipeline", &ev);
                 },
             ));
-
-            // Esc-to-cancel: a second hotkey on the same dispatcher toggles
-            // the pipeline cancel flag.
-            let cancel_handle = pipeline.cancel_handle();
-            let esc_binding = HotkeyBinding {
-                modifiers: vec![],
-                key: "Escape".into(),
-            };
-            match dispatcher.register(&esc_binding) {
-                Ok(mut esc_rx) => {
-                    tracing::info!("esc cancel hotkey registered");
-                    std::thread::spawn(move || {
-                        while let Some(ev) = esc_rx.blocking_recv() {
-                            if matches!(ev, crate::hotkey::HotkeyEvent::Pressed) {
-                                tracing::info!("esc pressed, requesting cancel");
-                                cancel_handle.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                        }
-                    });
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "esc cancel hotkey registration failed");
-                }
-            }
-            // Keep the dispatcher alive for the rest of the app's lifetime.
-            std::mem::forget(dispatcher);
+            cancel_slot.set(pipeline.cancel_handle()).ok();
             if let Some(hk_rx) = hk_rx {
                 std::thread::spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread()
