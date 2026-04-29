@@ -320,6 +320,7 @@ impl Refine {
                 match resp.chunk().await {
                     Ok(Some(bytes)) => {
                         buffer.push_str(&String::from_utf8_lossy(&bytes));
+                        // SSE events are separated by \n\n
                         while let Some(idx) = buffer.find("\n\n") {
                             let event: String = buffer.drain(..idx + 2).collect();
                             for line in event.lines() {
@@ -548,6 +549,36 @@ mod tests {
             .refine_with_context(&preset(), "hello", None)
             .await
             .unwrap();
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn refine_stream_without_context_uses_two_messages() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/chat/completions")
+            .match_request(|req| {
+                req.utf8_lossy_body()
+                    .map(|b| {
+                        b.contains(r#""role":"system","content":"Clean it.""#)
+                            && !b.contains("Kontext, auf den sich der Nutzer")
+                    })
+                    .unwrap_or(false)
+            })
+            .with_status(200)
+            .with_body("data: [DONE]\n\n")
+            .expect(1)
+            .create_async()
+            .await;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let _ = Refine::new(cfg(s.url()))
+                    .refine_stream_with_context(&preset(), "hello", None)
+                    .await
+                    .unwrap();
+            })
+            .await;
         m.assert_async().await;
     }
 }
