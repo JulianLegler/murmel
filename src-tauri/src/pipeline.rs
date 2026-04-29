@@ -32,6 +32,7 @@ pub enum PipelineEvent {
     Done,
     Cancelled,
     Error { message: String },
+    ContextConsumed,
 }
 
 /// Rough Whisper API turnaround estimate. Empirically the API runs at
@@ -59,6 +60,7 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
     history: Arc<HistoryStore>,
     secrets: Arc<dyn SecretStore>,
     selection_prober: Arc<dyn SelectionProber>,
+    context_store: Arc<crate::context::ContextStore>,
     on_event: Arc<E>,
     cancel: Arc<AtomicBool>,
 }
@@ -84,6 +86,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         history: Arc<HistoryStore>,
         secrets: Arc<dyn SecretStore>,
         selection_prober: Arc<dyn SelectionProber>,
+        context_store: Arc<crate::context::ContextStore>,
         on_event: E,
     ) -> Self {
         Self {
@@ -93,6 +96,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             history,
             secrets,
             selection_prober,
+            context_store,
             on_event: Arc::new(on_event),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -229,6 +233,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     .map_err(|e| e.to_string())?
                     .filter(|k| !k.is_empty())
                     .ok_or_else(|| "Set your OpenAI API key in Settings".to_string())?;
+                // One-shot context: Live mode discards but still consumes
+                // (so the strip clears at recording start).
+                if self.context_store.take().is_some() {
+                    (self.on_event)(PipelineEvent::ContextConsumed);
+                    tracing::info!("live: context captured but Live mode does not use it");
+                }
                 let model = "gpt-4o-mini-transcribe".to_string();
                 let (session, mut events) = RealtimeSession::start(key, model)
                     .await
@@ -407,6 +417,19 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
 
     async fn process(self: Arc<Self>, samples: Vec<i16>, sample_rate: u32, channels: u16) {
         tracing::info!(samples = samples.len(), "process: starting");
+        let captured = self.context_store.take();
+        let whisper_prompt: Option<String> = captured
+            .as_ref()
+            .map(|c| crate::context::truncate_for_whisper_prompt(&c.text));
+        let refine_ctx_owned: Option<String> = captured.as_ref().map(|c| c.text.clone());
+        let context_chars: u32 = captured
+            .as_ref()
+            .map(|c| c.text.chars().count() as u32)
+            .unwrap_or(0);
+        let context_used_flag = captured.is_some();
+        if context_used_flag {
+            (self.on_event)(PipelineEvent::ContextConsumed);
+        }
         // Always downsample to 16 kHz mono before upload — Whisper internally
         // resamples there anyway, so it's lossless for accuracy and keeps the
         // file size predictable (1.92 MB/min).
@@ -469,7 +492,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 bytes = wav.len(),
                 "process: posting chunk to whisper"
             );
-            let text = match self.stt.transcribe(wav).await {
+            let text = match self
+                .stt
+                .transcribe_with_prompt(wav, whisper_prompt.as_deref())
+                .await
+            {
                 Ok(t) => {
                     tracing::info!(idx, text_len = t.len(), "process: chunk ok");
                     total_bytes_received += t.len() as u64;
@@ -538,8 +565,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_cost_usd: None,
             bytes_sent: wav_bytes,
             bytes_received: total_bytes_received,
-            context_used: false,
-            context_chars: 0,
+            context_used: context_used_flag,
+            context_chars,
         };
         cost.stt_cost_usd =
             pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds, &raw);
@@ -556,7 +583,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             (self.on_event)(PipelineEvent::Refining {
                 estimated_secs: estimate_refine_secs(raw.len()),
             });
-            match self.refine.refine_stream(&preset, &raw).await {
+            match self
+                .refine
+                .refine_stream_with_context(&preset, &raw, refine_ctx_owned.as_deref())
+                .await
+            {
                 Ok((model, mut rx)) => {
                     cost.refine_model = Some(model.clone());
                     let mut ks = match inject::EnigoKeystroke::new() {
@@ -647,7 +678,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 (self.on_event)(PipelineEvent::Refining {
                     estimated_secs: estimate_refine_secs(raw.len()),
                 });
-                match self.refine.refine(&p, &raw).await {
+                match self
+                    .refine
+                    .refine_with_context(&p, &raw, refine_ctx_owned.as_deref())
+                    .await
+                {
                     Ok(r) => {
                         cost.refine_model = Some(r.model.clone());
                         cost.bytes_received += r.text.len() as u64;
@@ -706,6 +741,16 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
         };
         let preset_name = Some(preset.name.clone());
+        let captured = self.context_store.take();
+        let refine_ctx_owned: Option<String> = captured.as_ref().map(|c| c.text.clone());
+        let context_chars: u32 = captured
+            .as_ref()
+            .map(|c| c.text.chars().count() as u32)
+            .unwrap_or(0);
+        let context_used_flag = captured.is_some();
+        if context_used_flag {
+            (self.on_event)(PipelineEvent::ContextConsumed);
+        }
         let mut cost = CostInfo {
             audio_seconds: 0.0,
             stt_cost_usd: 0.0,
@@ -716,13 +761,17 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_cost_usd: None,
             bytes_sent: raw.len() as u64,
             bytes_received: 0,
-            context_used: false,
-            context_chars: 0,
+            context_used: context_used_flag,
+            context_chars,
         };
         (self.on_event)(PipelineEvent::Refining {
             estimated_secs: estimate_refine_secs(raw.len()),
         });
-        let final_text = match self.refine.refine(&preset, &raw).await {
+        let final_text = match self
+            .refine
+            .refine_with_context(&preset, &raw, refine_ctx_owned.as_deref())
+            .await
+        {
             Ok(r) => {
                 cost.refine_model = Some(r.model.clone());
                 cost.bytes_received += r.text.len() as u64;
