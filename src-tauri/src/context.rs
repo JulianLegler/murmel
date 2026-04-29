@@ -72,11 +72,8 @@ pub fn preview_of(text: &str) -> ContextPreview {
     let trimmed_char_count = trimmed.chars().count();
     let head: String = trimmed.chars().take(60).collect();
     let head_char_count = head.chars().count();
-    // Add ellipsis if: the text was cut at 60 chars, cut at a newline, or
-    // the first line itself exceeded 60 chars.
-    let truncated = char_count as usize > trimmed_char_count  // had newline
-        || head_char_count < trimmed_char_count               // first line > 60
-        || char_count > 60;                                   // total > 60
+    let truncated = (char_count as usize) > trimmed_char_count  // text had a newline → first line shown
+        || head_char_count < trimmed_char_count;                // first line itself exceeded 60 chars
     let preview_60 = if truncated {
         format!("{head}…")
     } else {
