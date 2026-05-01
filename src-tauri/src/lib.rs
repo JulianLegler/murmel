@@ -445,6 +445,7 @@ pub fn run() {
     };
 
     let initial_hotkey = settings.hotkey.clone();
+    let start_hidden = settings.start_hidden;
 
     let context_store: Arc<crate::context::ContextStore> =
         Arc::new(crate::context::ContextStore::new());
@@ -530,6 +531,9 @@ pub fn run() {
                         api.prevent_close();
                     }
                 });
+                if start_hidden {
+                    let _ = main.hide();
+                }
             }
 
             // Tray icon with active-preset submenu, Settings, Quit
