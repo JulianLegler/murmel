@@ -44,7 +44,13 @@
 <label><input type="checkbox" bind:checked={settings.end_beep} onchange={onchange} /> End beep</label>
 <label><input type="checkbox" bind:checked={settings.auto_start} onchange={onchange} /> Start with Windows</label>
 <label><input type="checkbox" bind:checked={settings.verbose_logging} onchange={onchange} /> Verbose logging</label>
+<label>
+  <input type="checkbox" bind:checked={settings.context_capture_enabled} onchange={onchange} />
+  Kontext per Doppel-Ctrl+C erfassen
+  <span class="hint">— Änderung wirkt erst nach App-Neustart</span>
+</label>
 
 <style>
   label { display: block; margin: 8px 0; }
+  .hint { color: #888; font-size: 12px; }
 </style>

@@ -34,6 +34,7 @@ export type Settings = {
   auto_start: boolean;
   verbose_logging: boolean;
   paste_mode: PasteMode;
+  context_capture_enabled: boolean;
   presets: PresetStore;
 };
 
