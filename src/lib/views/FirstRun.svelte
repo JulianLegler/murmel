@@ -25,7 +25,7 @@
       <div class="logo" aria-hidden="true">
         <span></span><span></span><span></span>
       </div>
-      <span class="wordmark">Murmur</span>
+      <span class="wordmark">Murmel</span>
     </div>
 
     <h1 class="headline">
@@ -34,7 +34,7 @@
     </h1>
 
     <p class="lede">
-      Murmur turns your voice into clean, ready-to-paste text in any Windows app.
+      Murmel turns your voice into clean, ready-to-paste text in any Windows app.
       Hold the hotkey, talk, release — your words land where the cursor is.
     </p>
 

@@ -221,7 +221,7 @@ async fn show_settings_window(app: tauri::AppHandle) -> Result<(), String> {
         let _ = w.set_focus();
     } else {
         WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("/".into()))
-            .title("Murmur")
+            .title("Murmel")
             .inner_size(800.0, 600.0)
             .build()
             .map_err(|e| e.to_string())?;
@@ -556,7 +556,7 @@ fn spawn_cursor_passthrough_thread(app: tauri::AppHandle) {
 pub fn run() {
     migration::migrate_data_dir();
     let _ = logging::init(false);
-    tracing::info!("murmur starting");
+    tracing::info!("murmel starting");
     migration::migrate_keyring();
     let cfg_path = Settings::config_path().expect("config path");
     let settings = Settings::load(&cfg_path).unwrap_or_else(|e| {
@@ -652,7 +652,7 @@ pub fn run() {
                 "overlay",
                 WebviewUrl::App("overlay".into()),
             )
-            .title("Murmur Overlay")
+            .title("Murmel Overlay")
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
@@ -701,7 +701,7 @@ pub fn run() {
                 "tray",
                 WebviewUrl::App("tray".into()),
             )
-            .title("Murmur Tray")
+            .title("Murmel Tray")
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
@@ -787,7 +787,7 @@ pub fn run() {
                 // Right-click keeps the native menu (Windows convention);
                 // left-click is handled below to show the styled popover.
                 .show_menu_on_left_click(false)
-                .tooltip("Murmur")
+                .tooltip("Murmel")
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -818,7 +818,7 @@ pub fn run() {
                                 "main",
                                 WebviewUrl::App("/".into()),
                             )
-                            .title("Murmur")
+                            .title("Murmel")
                             .inner_size(800.0, 600.0)
                             .build();
                         }

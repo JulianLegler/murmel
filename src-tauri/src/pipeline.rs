@@ -475,7 +475,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         wav.len() / 1024 / 1024
                     ),
                 });
-                if let Some(dir) = dirs::data_dir().map(|d| d.join("murmur").join("failed")) {
+                if let Some(dir) = dirs::data_dir().map(|d| d.join("murmel").join("failed")) {
                     let _ = std::fs::create_dir_all(&dir);
                     let ts = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -520,7 +520,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 }
                 Err(e) => {
                     tracing::warn!(idx, error = %e, "process: whisper chunk failed");
-                    if let Some(dir) = dirs::data_dir().map(|d| d.join("murmur").join("failed"))
+                    if let Some(dir) = dirs::data_dir().map(|d| d.join("murmel").join("failed"))
                     {
                         let _ = std::fs::create_dir_all(&dir);
                         let ts = std::time::SystemTime::now()

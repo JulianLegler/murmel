@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Murmur app icon. Hand-translated from design_handoff_murmur/design/brand.jsx <AppIcon>.
+  Murmel app icon. Hand-translated from design_handoff_murmur/design/brand.jsx <AppIcon>.
   oklch values computed to sRGB hex so any rasterizer can render this correctly.
 
   Geometry: 1024x1024 squircle (radius 23.5%) holding a violet→cyan ripple mark.

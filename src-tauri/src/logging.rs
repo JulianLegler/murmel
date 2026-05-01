@@ -7,7 +7,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 pub fn init(verbose: bool) -> anyhow::Result<()> {
     let log_dir = log_dir()?;
     std::fs::create_dir_all(&log_dir)?;
-    let log_path = log_dir.join("murmur.log");
+    let log_path = log_dir.join("murmel.log");
 
     // Write a startup marker via plain std::fs so we can prove the file path
     // works even if tracing is misconfigured.
@@ -18,7 +18,7 @@ pub fn init(verbose: bool) -> anyhow::Result<()> {
             .open(&log_path)?;
         writeln!(
             f,
-            "--- murmur start {} ---",
+            "--- murmel start {} ---",
             chrono::Utc::now().to_rfc3339()
         )
         .ok();
@@ -69,5 +69,5 @@ impl<'a> Write for SyncFileGuard<'a> {
 
 pub fn log_dir() -> anyhow::Result<PathBuf> {
     let base = dirs::data_dir().ok_or_else(|| anyhow::anyhow!("no APPDATA"))?;
-    Ok(base.join("murmur").join("logs"))
+    Ok(base.join("murmel").join("logs"))
 }

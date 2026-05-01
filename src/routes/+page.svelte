@@ -72,7 +72,7 @@
         <div class="logo" aria-hidden="true">
           <span></span><span></span><span></span>
         </div>
-        <span class="wordmark">Murmur</span>
+        <span class="wordmark">Murmel</span>
       </div>
       <nav class="nav">
         {#each navItems as item (item.id)}
@@ -174,7 +174,7 @@
     padding: 6px 8px 8px;
   }
   /* Three concentric "ripple" arcs in the primary gradient, evoking the
-     Murmur logo without pulling in an SVG file. */
+     Murmel logo without pulling in an SVG file. */
   .logo {
     position: relative;
     width: 22px;

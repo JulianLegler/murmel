@@ -22,7 +22,7 @@
   }
 </script>
 
-<p class="lede">Configure how Murmur behaves day to day.</p>
+<p class="lede">Configure how Murmel behaves day to day.</p>
 
 <!-- Audio -->
 <section class="card">
@@ -169,7 +169,7 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Launch at startup</div>
-        <div class="row-hint">Murmur starts hidden in your tray when you sign in.</div>
+        <div class="row-hint">Murmel starts hidden in your tray when you sign in.</div>
       </div>
       <div class="row-control">
         <label class="toggle">
@@ -205,7 +205,7 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Verbose logging</div>
-        <div class="row-hint">Writes detailed events to <code>%APPDATA%\murmur\logs\murmur.log</code>.</div>
+        <div class="row-hint">Writes detailed events to <code>%APPDATA%\murmel\logs\murmel.log</code>.</div>
       </div>
       <div class="row-control">
         <label class="toggle">

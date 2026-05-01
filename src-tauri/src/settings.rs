@@ -138,7 +138,7 @@ impl Settings {
                 "no APPDATA",
             ))
         })?;
-        Ok(base.join("murmur").join("config.json"))
+        Ok(base.join("murmel").join("config.json"))
     }
 }
 

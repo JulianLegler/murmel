@@ -1,17 +1,17 @@
-//! One-shot migrations for the Whisper → Murmur rebrand.
+//! One-shot migrations for the Whisper → Murmel rebrand.
 //!
-//! - `%APPDATA%\whisper\` → `%APPDATA%\murmur\` (preserves config.json,
+//! - `%APPDATA%\whisper\` → `%APPDATA%\murmel\` (preserves config.json,
 //!   history SQLite, logs, failed-chunk dumps).
-//! - Keyring service `"whisper"` → `"murmur"` (openai/openrouter keys).
+//! - Keyring service `"whisper"` → `"murmel"` (openai/openrouter keys).
 //!
 //! Both are idempotent: re-running on an already-migrated profile is a no-op.
 
 use crate::secrets::{KEY_OPENAI, KEY_OPENROUTER};
 
 const OLD_DIR: &str = "whisper";
-const NEW_DIR: &str = "murmur";
+const NEW_DIR: &str = "murmel";
 const OLD_SERVICE: &str = "whisper";
-const NEW_SERVICE: &str = "murmur";
+const NEW_SERVICE: &str = "murmel";
 
 /// Move the legacy AppData directory in place. Must run BEFORE
 /// `logging::init` — otherwise the logger creates the new dir first and the
@@ -25,21 +25,21 @@ pub fn migrate_data_dir() {
     }
     if let Err(e) = std::fs::rename(&old, &new) {
         eprintln!(
-            "[murmur] failed to migrate {} → {}: {e}",
+            "[murmel] failed to migrate {} → {}: {e}",
             old.display(),
             new.display()
         );
         return;
     }
     let old_log = new.join("logs").join("whisper.log");
-    let new_log = new.join("logs").join("murmur.log");
+    let new_log = new.join("logs").join("murmel.log");
     if old_log.exists() && !new_log.exists() {
         let _ = std::fs::rename(old_log, new_log);
     }
 }
 
 /// Copy any credentials stored under the legacy `"whisper"` keyring service to
-/// `"murmur"` and remove the originals. Safe to call repeatedly: if the new
+/// `"murmel"` and remove the originals. Safe to call repeatedly: if the new
 /// service already has a value for a key, the old entry is left untouched.
 pub fn migrate_keyring() {
     for key in [KEY_OPENAI, KEY_OPENROUTER] {
@@ -59,7 +59,7 @@ pub fn migrate_keyring() {
                     continue;
                 }
                 let _ = old.delete_credential();
-                tracing::info!(key, "keyring migrate: copied whisper → murmur");
+                tracing::info!(key, "keyring migrate: copied whisper → murmel");
             }
             Err(keyring::Error::NoEntry) => {}
             Err(e) => tracing::warn!(key, error = %e, "keyring migrate: read failed"),
