@@ -56,6 +56,8 @@ pub struct Settings {
     pub context_capture_enabled: bool,
     #[serde(default = "default_idle_minimize_timeout_ms")]
     pub idle_minimize_timeout_ms: u64,
+    #[serde(default)]
+    pub start_hidden: bool,
     pub presets: crate::presets::PresetStore,
 }
 
@@ -87,6 +89,7 @@ impl Default for Settings {
             paste_mode: PasteMode::default(),
             context_capture_enabled: true,
             idle_minimize_timeout_ms: 3000,
+            start_hidden: false,
             presets,
         }
     }
@@ -208,5 +211,43 @@ mod tests {
         s.save(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded.idle_minimize_timeout_ms, 1500);
+    }
+
+    #[test]
+    fn start_hidden_defaults_to_false_when_missing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let raw = serde_json::json!({
+            "version": CURRENT_VERSION,
+            "hotkey": { "modifiers": ["Ctrl"], "key": "Space" },
+            "audio_device": null,
+            "language": "auto",
+            "stt_model": "whisper-1",
+            "refine_model": "openai/gpt-4o-mini",
+            "active_preset_id": null,
+            "overlay_enabled": true,
+            "start_beep": true,
+            "end_beep": true,
+            "auto_start": false,
+            "verbose_logging": false,
+            "paste_mode": "clipboard",
+            "context_capture_enabled": true,
+            "idle_minimize_timeout_ms": 3000,
+            "presets": { "presets": [], "active_id": null }
+        });
+        std::fs::write(&path, raw.to_string()).unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.start_hidden, false);
+    }
+
+    #[test]
+    fn start_hidden_round_trips() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut s = Settings::default();
+        s.start_hidden = true;
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.start_hidden, true);
     }
 }
