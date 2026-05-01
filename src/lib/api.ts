@@ -54,6 +54,11 @@ export type HistoryEntry = {
   bytes_received: number;
 };
 
+export type ContextPreview = {
+  preview_60: string;
+  char_count: number;
+};
+
 export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (s: Settings) => invoke<void>("save_settings", { new: s }),
@@ -73,4 +78,6 @@ export const api = {
     invoke<void>("set_overlay_expanded", { expanded }),
   setOverlayWidth: (width: number) =>
     invoke<void>("set_overlay_width", { width }),
+  clearContext: () => invoke<void>("clear_context"),
+  getContextPreview: () => invoke<ContextPreview | null>("get_context_preview"),
 };

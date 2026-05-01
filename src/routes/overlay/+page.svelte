@@ -1,7 +1,7 @@
 <script lang="ts">
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
-  import { api, type Preset, type Settings } from "$lib/api";
+  import { api, type Preset, type Settings, type ContextPreview } from "$lib/api";
 
   type Ev =
     | { kind: "selection_detected"; chars: number }
@@ -10,7 +10,8 @@
     | { kind: "refining"; estimated_secs: number }
     | { kind: "done" }
     | { kind: "cancelled" }
-    | { kind: "error"; message: string };
+    | { kind: "error"; message: string }
+    | { kind: "context_consumed" };
 
   const BAR_COUNT = 14;
   let status = $state("Ready");
@@ -35,6 +36,12 @@
   let lastReportedWidth = 0;
   let resizeObserver: ResizeObserver | null = null;
   let menuEl = $state<HTMLDivElement | null>(null);
+  let contextPreview = $state<ContextPreview | null>(null);
+  let stripExpanded = $state(false);
+  let collapseTimer: ReturnType<typeof setTimeout> | null = null;
+  const STRIP_COLLAPSE_DELAY_MS = 2000;
+  let unlistenContextCaptured: (() => void) | null = null;
+  let unlistenContextCleared: (() => void) | null = null;
 
   async function loadPresets() {
     try {
@@ -120,6 +127,32 @@
       progressTimer = null;
     }
   }
+
+  function expandStripWithTimer() {
+    stripExpanded = true;
+    if (collapseTimer) clearTimeout(collapseTimer);
+    collapseTimer = setTimeout(() => {
+      stripExpanded = false;
+      collapseTimer = null;
+    }, STRIP_COLLAPSE_DELAY_MS);
+  }
+
+  function clearCollapseTimer() {
+    if (collapseTimer) {
+      clearTimeout(collapseTimer);
+      collapseTimer = null;
+    }
+  }
+
+  async function clearContextClicked() {
+    clearCollapseTimer();
+    try {
+      await api.clearContext();
+    } catch (e) {
+      console.warn("[overlay] clearContext failed", e);
+    }
+  }
+
   let hideTimeout: ReturnType<typeof setTimeout> | null = null;
   let unlisten: (() => void) | null = null;
 
@@ -161,6 +194,35 @@
         }
       }
     });
+
+    // Bootstrap if a capture happened before the overlay mounted.
+    try {
+      const p = await api.getContextPreview();
+      if (p) {
+        contextPreview = p;
+        expandStripWithTimer();
+        api.setOverlayExpanded(true).catch(() => {});
+      }
+    } catch (e) {
+      console.warn("[overlay] getContextPreview failed", e);
+    }
+
+    unlistenContextCaptured = await listen<ContextPreview | null>(
+      "context_captured",
+      (ev) => {
+        if (!ev.payload) return;
+        contextPreview = ev.payload;
+        expandStripWithTimer();
+        api.setOverlayExpanded(true).catch(() => {});
+      },
+    );
+
+    unlistenContextCleared = await listen("context_cleared", () => {
+      contextPreview = null;
+      clearCollapseTimer();
+      if (!menuOpen) api.setOverlayExpanded(false).catch(() => {});
+    });
+
     unlisten = await listen<Ev>("pipeline", (e) => {
       console.log("[overlay] pipeline event", e.payload);
       const p = e.payload;
@@ -204,6 +266,11 @@
           stopProgress();
           show("Cancelled", 1200);
           break;
+        case "context_consumed":
+          contextPreview = null;
+          clearCollapseTimer();
+          if (!menuOpen) api.setOverlayExpanded(false).catch(() => {});
+          break;
         case "error":
           recording = false;
           selectionChars = 0;
@@ -221,6 +288,9 @@
     if (unlistenPreset) unlistenPreset();
     if (unlistenPresetsChanged) unlistenPresetsChanged();
     if (unlistenSelection) unlistenSelection();
+    if (unlistenContextCaptured) unlistenContextCaptured();
+    if (unlistenContextCleared) unlistenContextCleared();
+    clearCollapseTimer();
     if (resizeObserver) resizeObserver.disconnect();
     if (progressTimer) clearInterval(progressTimer);
   });
@@ -265,6 +335,8 @@
   const activeName = $derived(
     presets.find((p) => p.id === activeId)?.name ?? "—"
   );
+
+  const activePresetIsLive = $derived(settingsRef?.paste_mode === "live");
 
 </script>
 
@@ -317,6 +389,28 @@
       {/if}
     </div>
   </div>
+  {#if contextPreview}
+    <button
+      type="button"
+      class="context-strip"
+      class:expanded={stripExpanded}
+      class:warn={activePresetIsLive}
+      title={activePresetIsLive
+        ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
+        : "Klick zum Verwerfen"}
+      onmouseenter={() => { stripExpanded = true; clearCollapseTimer(); }}
+      onmouseleave={() => expandStripWithTimer()}
+      onclick={clearContextClicked}
+    >
+      <span class="strip-icon">📎</span>
+      {#if activePresetIsLive}
+        <span class="strip-warn">⚠️</span>
+      {/if}
+      {#if stripExpanded}
+        <span class="strip-text">{contextPreview.preview_60}</span>
+      {/if}
+    </button>
+  {/if}
 {/if}
 
 <style>
@@ -456,5 +550,52 @@
   .menu-item.active {
     background: rgba(255, 51, 51, 0.25);
     color: #fff;
+  }
+  .context-strip {
+    position: fixed;
+    bottom: -22px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(20, 20, 20, 0.85);
+    color: #ddd;
+    border: none;
+    font-family: -apple-system, system-ui, sans-serif;
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    backdrop-filter: blur(8px);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+    transition: max-width 200ms ease, padding 200ms ease;
+    max-width: 28px;
+  }
+  .context-strip.expanded {
+    max-width: 320px;
+    padding: 3px 12px;
+  }
+  .context-strip.warn {
+    border: 1px solid rgba(255, 200, 0, 0.45);
+  }
+  .context-strip:hover {
+    background: rgba(40, 40, 40, 0.92);
+    color: #fff;
+  }
+  .strip-icon {
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+  .strip-warn {
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .strip-text {
+    text-overflow: ellipsis;
+    overflow: hidden;
   }
 </style>
