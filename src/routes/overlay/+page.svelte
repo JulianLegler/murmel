@@ -402,50 +402,52 @@
     onmouseleave={() => { pillHovered = false; }}
   >
     <div class="dot"></div>
-    <span class="status">{status}</span>
-    {#if recording}
-      <div class="wave">
-        {#each history as h, i (i)}
-          <div class="bar" style="height: {Math.max(8, h * 100)}%"></div>
-        {/each}
-      </div>
-    {:else if phase !== "idle"}
-      <div class="progress" class:refine={phase === "refining"}>
-        <div class="progress-fill" style="width: {progress * 100}%"></div>
-      </div>
-    {/if}
-    {#if selectionChars > 0 && !recording}
-      <span class="hint">Press shortcut to refactor</span>
-    {:else if settingsRef}
-      <button
-        class="mode-btn"
-        title="Paste mode (click to cycle)"
-        onclick={togglePasteMode}
-      >
-        {modeLabel(settingsRef.paste_mode)}
-      </button>
-    {/if}
-    <div class="preset-wrap">
-      <button
-        class="preset-btn"
-        title="Active preset"
-        onclick={toggleMenu}
-      >
-        {activeName} <span class="caret">▾</span>
-      </button>
-      {#if menuOpen}
-        <div class="menu" bind:this={menuEl}>
-          {#each presets as p (p.id)}
-            <button
-              class="menu-item"
-              class:active={p.id === activeId}
-              onclick={() => pickPreset(p.id)}
-            >
-              {p.name}
-            </button>
+    <div class="content">
+      <span class="status">{status}</span>
+      {#if recording}
+        <div class="wave">
+          {#each history as h, i (i)}
+            <div class="bar" style="height: {Math.max(8, h * 100)}%"></div>
           {/each}
         </div>
+      {:else if phase !== "idle"}
+        <div class="progress" class:refine={phase === "refining"}>
+          <div class="progress-fill" style="width: {progress * 100}%"></div>
+        </div>
       {/if}
+      {#if selectionChars > 0 && !recording}
+        <span class="hint">Press shortcut to refactor</span>
+      {:else if settingsRef}
+        <button
+          class="mode-btn"
+          title="Paste mode (click to cycle)"
+          onclick={togglePasteMode}
+        >
+          {modeLabel(settingsRef.paste_mode)}
+        </button>
+      {/if}
+      <div class="preset-wrap">
+        <button
+          class="preset-btn"
+          title="Active preset"
+          onclick={toggleMenu}
+        >
+          {activeName} <span class="caret">▾</span>
+        </button>
+        {#if menuOpen}
+          <div class="menu" bind:this={menuEl}>
+            {#each presets as p (p.id)}
+              <button
+                class="menu-item"
+                class:active={p.id === activeId}
+                onclick={() => pickPreset(p.id)}
+              >
+                {p.name}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
     </div>
   </div>
   {#if contextPreview}
@@ -499,19 +501,44 @@
     align-items: center;
     gap: 10px;
     box-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
-    transition: padding 200ms ease, gap 200ms ease;
+    transition:
+      padding 240ms cubic-bezier(0.4, 0, 0.2, 1),
+      gap 240ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .content {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    /* Clip horizontally for the width animation; keep vertical visible so the
+       absolutely-positioned preset-menu (which opens upward) is not clipped. */
+    overflow: clip visible;
+    max-width: 1200px;
+    opacity: 1;
+    transition:
+      max-width 240ms cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 140ms cubic-bezier(0.4, 0, 0.2, 1) 100ms;
   }
   .pill.minimized {
     padding: 6px;
     gap: 0;
   }
-  .pill.minimized .status,
-  .pill.minimized .wave,
-  .pill.minimized .progress,
-  .pill.minimized .hint,
-  .pill.minimized .mode-btn,
-  .pill.minimized .preset-wrap {
-    display: none;
+  .pill.minimized .content {
+    max-width: 0;
+    opacity: 0;
+    transition:
+      max-width 240ms cubic-bezier(0.4, 0, 0.2, 1) 80ms,
+      opacity 140ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .pill.minimized .content > * {
+    pointer-events: none;
+  }
+  @keyframes dot-tuck {
+    0% { transform: scale(1); }
+    50% { transform: scale(1.12); }
+    100% { transform: scale(1); }
+  }
+  .pill.minimized .dot {
+    animation: dot-tuck 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
   }
   .dot {
     width: 10px;
