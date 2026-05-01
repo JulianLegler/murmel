@@ -201,6 +201,7 @@ fn get_context_preview(
 
 const OVERLAY_W: f64 = 340.0;
 const OVERLAY_W_MAX: f64 = 1200.0;
+const OVERLAY_W_MIN: f64 = 40.0;
 const OVERLAY_FULL_H: f64 = 240.0;
 const OVERLAY_PILL_H: f64 = 50.0;
 const OVERLAY_BOTTOM_GAP: f64 = 40.0;
@@ -270,7 +271,7 @@ async fn set_overlay_width(app: tauri::AppHandle, width: f64) -> Result<(), Stri
         return Ok(());
     };
     let scale = overlay.scale_factor().unwrap_or(1.0);
-    let target_logical = width.clamp(OVERLAY_W, OVERLAY_W_MAX);
+    let target_logical = width.clamp(OVERLAY_W_MIN, OVERLAY_W_MAX);
     let target_phys = (target_logical * scale).round() as i32;
 
     let cur_pos = overlay
