@@ -495,6 +495,19 @@
     align-items: center;
     gap: 10px;
     box-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
+    transition: padding 200ms ease, gap 200ms ease;
+  }
+  .pill.minimized {
+    padding: 6px;
+    gap: 0;
+  }
+  .pill.minimized .status,
+  .pill.minimized .wave,
+  .pill.minimized .progress,
+  .pill.minimized .hint,
+  .pill.minimized .mode-btn,
+  .pill.minimized .preset-wrap {
+    display: none;
   }
   .dot {
     width: 10px;
