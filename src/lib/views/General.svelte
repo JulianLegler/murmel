@@ -49,6 +49,17 @@
   Kontext per Doppel-Ctrl+C erfassen
   <span class="hint">— Änderung wirkt erst nach App-Neustart</span>
 </label>
+<label>
+  Pille minimieren nach (ms):
+  <input
+    type="number"
+    min="0"
+    step="500"
+    bind:value={settings.idle_minimize_timeout_ms}
+    onchange={onchange}
+  />
+  <span class="hint">— 0 = aus</span>
+</label>
 
 <style>
   label { display: block; margin: 8px 0; }
