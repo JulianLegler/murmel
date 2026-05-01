@@ -134,6 +134,10 @@
     collapseTimer = setTimeout(() => {
       stripExpanded = false;
       collapseTimer = null;
+      // Strip is still visible (just collapsed to icon) and within the
+      // pill's always-interactive bottom region, so we no longer need
+      // the whole window expanded for click capture.
+      if (!menuOpen) api.setOverlayExpanded(false).catch(() => {});
     }, STRIP_COLLAPSE_DELAY_MS);
   }
 
@@ -395,6 +399,9 @@
       class="context-strip"
       class:expanded={stripExpanded}
       class:warn={activePresetIsLive}
+      aria-label={activePresetIsLive
+        ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
+        : "Klick zum Verwerfen"}
       title={activePresetIsLive
         ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
         : "Klick zum Verwerfen"}
