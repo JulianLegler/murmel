@@ -283,9 +283,34 @@ async fn set_overlay_width(app: tauri::AppHandle, width: f64) -> Result<(), Stri
     if (cur_size.width as i32 - target_phys).abs() < 2 {
         return Ok(());
     }
-    // Keep the pill horizontally centered: shift x so the center stays put.
-    let dx = (cur_size.width as i32 - target_phys) / 2;
-    let new_x = cur_pos.x + dx;
+    // Re-derive x from the monitor center each call rather than shifting
+    // from cur_pos by half the delta. The latter accumulates a 0.5 px
+    // truncation error per frame; over a 240 ms 60 fps animation the pill
+    // visibly drifts off-center.
+    let monitors = overlay
+        .available_monitors()
+        .map_err(|e| format!("available_monitors: {e}"))?;
+    let cur_center_x = cur_pos.x as f64 + cur_size.width as f64 / 2.0;
+    let cur_center_y = cur_pos.y as f64 + cur_size.height as f64 / 2.0;
+    let monitor = monitors
+        .iter()
+        .find(|m| {
+            let p = m.position();
+            let s = m.size();
+            let x_min = p.x as f64;
+            let y_min = p.y as f64;
+            let x_max = x_min + s.width as f64;
+            let y_max = y_min + s.height as f64;
+            cur_center_x >= x_min
+                && cur_center_x < x_max
+                && cur_center_y >= y_min
+                && cur_center_y < y_max
+        })
+        .or_else(|| monitors.first())
+        .ok_or_else(|| "no monitor found".to_string())?;
+    let m_pos = monitor.position();
+    let m_size = monitor.size();
+    let new_x = m_pos.x + (m_size.width as i32 - target_phys) / 2;
     let new_y = cur_pos.y;
     let new_h = cur_size.height as i32;
 
