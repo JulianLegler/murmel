@@ -40,6 +40,21 @@
   let stripExpanded = $state(false);
   let collapseTimer: ReturnType<typeof setTimeout> | null = null;
   const STRIP_COLLAPSE_DELAY_MS = 2000;
+  let minimized = $state(false);
+  let pillHovered = $state(false);
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function cancelMinimize() {
+    minimized = false;
+    clearIdleTimer();
+  }
   let unlistenContextCaptured: (() => void) | null = null;
   let unlistenContextCleared: (() => void) | null = null;
 
@@ -188,6 +203,7 @@
       loadPresets();
     });
     unlistenSelection = await listen<number>("selection_state", (e) => {
+      cancelMinimize();
       const n = e.payload;
       selectionChars = n;
       if (!recording) {
@@ -214,6 +230,7 @@
     unlistenContextCaptured = await listen<ContextPreview | null>(
       "context_captured",
       (ev) => {
+        cancelMinimize();
         console.log("[overlay] context_captured", ev.payload);
         if (!ev.payload) return;
         contextPreview = ev.payload;
@@ -231,6 +248,7 @@
     unlisten = await listen<Ev>("pipeline", (e) => {
       console.log("[overlay] pipeline event", e.payload);
       const p = e.payload;
+      cancelMinimize();
       switch (p.kind) {
         case "selection_detected":
           selectionChars = p.chars;
@@ -296,6 +314,7 @@
     if (unlistenContextCaptured) unlistenContextCaptured();
     if (unlistenContextCleared) unlistenContextCleared();
     clearCollapseTimer();
+    clearIdleTimer();
     if (resizeObserver) resizeObserver.disconnect();
     if (progressTimer) clearInterval(progressTimer);
   });
@@ -334,6 +353,30 @@
     if (menuOpen) {
       window.addEventListener("click", handler);
       return () => window.removeEventListener("click", handler);
+    }
+  });
+
+  // Central idle-minimize controller. Re-runs whenever any input to the
+  // "is the pill idle?" decision changes — single source of truth instead
+  // of timer plumbing scattered across event handlers.
+  $effect(() => {
+    const timeout = settingsRef?.idle_minimize_timeout_ms ?? 0;
+    if (timeout <= 0) {
+      cancelMinimize();
+      return;
+    }
+    const idle =
+      status === "Ready" &&
+      phase === "idle" &&
+      !menuOpen &&
+      !recording &&
+      !pillHovered;
+    clearIdleTimer();
+    if (idle) {
+      idleTimer = setTimeout(() => {
+        minimized = true;
+        idleTimer = null;
+      }, timeout);
     }
   });
 
