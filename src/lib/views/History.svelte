@@ -4,6 +4,8 @@
 
   let entries = $state<HistoryEntry[]>([]);
   let copiedKey = $state<string | null>(null);
+  let expandedId = $state<string | null>(null);
+  let query = $state("");
 
   async function load() {
     entries = await api.getHistory();
@@ -29,18 +31,34 @@
 
   async function remove(id: string) {
     await api.deleteHistoryEntry(id);
+    if (expandedId === id) expandedId = null;
     await load();
   }
 
   async function clearAll() {
     if (!confirm("Delete all history entries?")) return;
     await api.clearHistory();
+    expandedId = null;
     await load();
+  }
+
+  function toggle(id: string) {
+    expandedId = expandedId === id ? null : id;
   }
 
   function formatTime(unix: number): string {
     const d = new Date(unix * 1000);
     return d.toLocaleString();
+  }
+
+  function relativeTime(unix: number): string {
+    const diff = Date.now() / 1000 - unix;
+    if (diff < 60) return "just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    const days = Math.floor(diff / 86400);
+    if (days < 7) return `${days}d ago`;
+    return new Date(unix * 1000).toLocaleDateString();
   }
 
   function formatCost(usd: number): string {
@@ -55,226 +73,439 @@
     return `${Math.floor(secs / 60)}m ${Math.round(secs % 60)}s`;
   }
 
-  function entryTotal(e: HistoryEntry): number {
-    return e.stt_cost_usd + (e.refine_cost_usd ?? 0);
-  }
-
-  const totalCost = $derived(
-    entries.reduce((acc, e) => acc + entryTotal(e), 0)
-  );
-
-  function tooltipFor(e: HistoryEntry): string {
-    const parts: string[] = [];
-    const sttLabel = e.stt_model ?? "Whisper";
-    parts.push(
-      `${sttLabel}: ${formatDuration(e.audio_seconds)} → ${formatCost(e.stt_cost_usd)}`
-    );
-    if (e.refine_model) {
-      const tokens =
-        e.refine_input_tokens != null && e.refine_output_tokens != null
-          ? ` (${e.refine_input_tokens} in / ${e.refine_output_tokens} out)`
-          : "";
-      const cost =
-        e.refine_cost_usd != null ? formatCost(e.refine_cost_usd) : "?";
-      parts.push(`Refine ${e.refine_model}${tokens} → ${cost}`);
-    }
-    if (e.bytes_sent > 0 || e.bytes_received > 0) {
-      parts.push(
-        `Network: ${formatBytes(e.bytes_sent)} sent / ${formatBytes(e.bytes_received)} received`
-      );
-    }
-    return parts.join("\n");
-  }
-
   function formatBytes(b: number): string {
     if (b < 1024) return `${b} B`;
     if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
     return `${(b / 1024 / 1024).toFixed(2)} MB`;
   }
+
+  function entryTotal(e: HistoryEntry): number {
+    return e.stt_cost_usd + (e.refine_cost_usd ?? 0);
+  }
+
+  function preview(e: HistoryEntry): string {
+    return e.final_text || e.raw || "(empty)";
+  }
+
+  const totalCost = $derived(
+    entries.reduce((acc, e) => acc + entryTotal(e), 0)
+  );
+  const totalDuration = $derived(
+    entries.reduce((acc, e) => acc + e.audio_seconds, 0)
+  );
+  const wordCount = $derived(
+    entries.reduce((acc, e) => acc + e.final_text.split(/\s+/).filter(Boolean).length, 0)
+  );
+
+  const filteredEntries = $derived(
+    query.trim() === ""
+      ? entries
+      : entries.filter((e) => {
+          const q = query.toLowerCase();
+          return (
+            e.final_text.toLowerCase().includes(q) ||
+            e.raw.toLowerCase().includes(q) ||
+            (e.preset_name?.toLowerCase().includes(q) ?? false)
+          );
+        })
+  );
 </script>
 
-<div class="header">
-  <p>
-    Last {entries.length} dictations. Stored locally only.
-    {#if totalCost > 0}
-      <span class="total">Total: {formatCost(totalCost)}</span>
+<header class="head">
+  <div>
+    <p class="lede">Last {entries.length} dictations · stored locally only.</p>
+  </div>
+  <div class="head-actions">
+    <button class="btn ghost" onclick={load} title="Refresh">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+        <path d="M14 8C14 11.3 11.3 14 8 14C4.7 14 2 11.3 2 8C2 4.7 4.7 2 8 2C10 2 11.7 3 12.8 4.5M13 2V5H10" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      Refresh
+    </button>
+    {#if entries.length > 0}
+      <button class="btn ghost danger" onclick={clearAll}>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <path d="M2.5 4H13.5M6 4V2.5C6 2.2 6.2 2 6.5 2H9.5C9.8 2 10 2.2 10 2.5V4M3.5 4L4 13C4 13.5 4.5 14 5 14H11C11.5 14 12 13.5 12 13L12.5 4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+        </svg>
+        Clear all
+      </button>
     {/if}
-  </p>
-  <button onclick={load}>Refresh</button>
-  {#if entries.length > 0}
-    <button class="danger" onclick={clearAll}>Clear all</button>
-  {/if}
-</div>
+  </div>
+</header>
+
+{#if entries.length > 0}
+  <div class="stats">
+    <div class="stat">
+      <div class="stat-label">Sessions</div>
+      <div class="stat-value tabular">{entries.length}</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Words</div>
+      <div class="stat-value tabular">{wordCount.toLocaleString()}</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Time</div>
+      <div class="stat-value tabular">{formatDuration(totalDuration)}</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Cost</div>
+      <div class="stat-value tabular accent">{formatCost(totalCost)}</div>
+    </div>
+  </div>
+
+  <div class="search">
+    <span class="search-icon" aria-hidden="true">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+        <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.3" />
+        <path d="M11 11L14 14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+      </svg>
+    </span>
+    <input
+      type="text"
+      placeholder="Search transcripts…"
+      bind:value={query}
+    />
+  </div>
+{/if}
 
 {#if entries.length === 0}
-  <p class="empty">No dictations yet.</p>
+  <div class="empty">No dictations yet.</div>
+{:else if filteredEntries.length === 0}
+  <div class="empty">No matches for “{query}”.</div>
 {:else}
   <ul class="list">
-    {#each entries as e (e.id)}
-      <li class="entry">
-        <div class="meta">
-          <span class="ts">{formatTime(e.timestamp)}</span>
-          {#if e.preset_name}<span class="preset">{e.preset_name}</span>{/if}
+    {#each filteredEntries as e (e.id)}
+      {@const isOpen = expandedId === e.id}
+      <li class="entry" class:open={isOpen}>
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="row" onclick={() => toggle(e.id)}>
+          {#if e.preset_name}
+            <span class="badge accent">{e.preset_name}</span>
+          {/if}
+          <div class="preview" class:wrap={isOpen}>{preview(e)}</div>
           {#if e.audio_seconds > 0}
-            <span class="duration">{formatDuration(e.audio_seconds)}</span>
+            <span class="meta-cell mono">{formatDuration(e.audio_seconds)}</span>
           {/if}
-          {#if e.bytes_sent > 0}
-            <span class="bytes" title="Bytes sent / received">
-              ↑{formatBytes(e.bytes_sent)} ↓{formatBytes(e.bytes_received)}
-            </span>
-          {/if}
-          <span class="cost" title={tooltipFor(e)}>{formatCost(entryTotal(e))}</span>
+          <span class="meta-cell tabular cost">{formatCost(entryTotal(e))}</span>
+          <span class="meta-cell relative">{relativeTime(e.timestamp)}</span>
+          <span class="caret" class:open={isOpen} aria-hidden="true">
+            <svg width="10" height="10" viewBox="0 0 8 8">
+              <path d="M 1 3 L 4 6 L 7 3" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" />
+            </svg>
+          </span>
         </div>
-        <div class="block">
-          <div class="block-head">
-            <span class="label">Final</span>
-            <button class="copy-btn" onclick={() => copyText(e.id, "final", e.final_text)}>
-              {copiedKey === `${e.id}:final` ? "Copied!" : "Copy"}
-            </button>
-          </div>
-          <div class="text">{e.final_text}</div>
-        </div>
-        {#if e.raw}
-          <div class="block">
-            <div class="block-head">
-              <span class="label">
-                Raw transcript{e.raw === e.final_text ? " (same as final)" : ""}
+
+        {#if isOpen}
+          <div class="details">
+            <div class="badges">
+              <span class="badge">{formatTime(e.timestamp)}</span>
+              {#if e.stt_model}<span class="badge">{e.stt_model}</span>{/if}
+              {#if e.refine_model}<span class="badge">{e.refine_model}</span>{/if}
+              {#if e.bytes_sent > 0}
+                <span class="badge">↑ {formatBytes(e.bytes_sent)} · ↓ {formatBytes(e.bytes_received)}</span>
+              {/if}
+              <span class="badge">
+                STT {formatCost(e.stt_cost_usd)}{#if e.refine_cost_usd != null} · Refine {formatCost(e.refine_cost_usd)}{/if}
               </span>
-              <button class="copy-btn" onclick={() => copyText(e.id, "raw", e.raw)}>
-                {copiedKey === `${e.id}:raw` ? "Copied!" : "Copy"}
-              </button>
+              {#if e.refine_input_tokens != null && e.refine_output_tokens != null}
+                <span class="badge">{e.refine_input_tokens} in · {e.refine_output_tokens} out</span>
+              {/if}
             </div>
-            <div class="raw">{e.raw}</div>
+
+            {#if e.raw && e.raw !== e.final_text}
+              <section class="block">
+                <div class="block-head">
+                  <span class="block-label">Raw transcript</span>
+                  <button
+                    class="btn ghost sm"
+                    onclick={(ev) => { ev.stopPropagation(); copyText(e.id, "raw", e.raw); }}
+                  >
+                    {copiedKey === `${e.id}:raw` ? "Copied!" : "Copy"}
+                  </button>
+                </div>
+                <div class="text raw">{e.raw}</div>
+              </section>
+            {/if}
+
+            <section class="block">
+              <div class="block-head">
+                <span class="block-label">
+                  {e.raw === e.final_text || !e.raw ? "Transcript" : "Refined"}
+                </span>
+                <div class="block-actions">
+                  <button
+                    class="btn ghost sm"
+                    onclick={(ev) => { ev.stopPropagation(); copyText(e.id, "final", e.final_text); }}
+                  >
+                    {copiedKey === `${e.id}:final` ? "Copied!" : "Copy"}
+                  </button>
+                  <button
+                    class="btn ghost sm danger"
+                    onclick={(ev) => { ev.stopPropagation(); remove(e.id); }}
+                  >Delete</button>
+                </div>
+              </div>
+              <div class="text">{e.final_text}</div>
+            </section>
           </div>
         {/if}
-        <div class="actions">
-          <button class="danger" onclick={() => remove(e.id)}>Delete</button>
-        </div>
       </li>
     {/each}
   </ul>
 {/if}
 
 <style>
-  .header {
+  .head {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 8px 0;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 16px;
   }
-  .header p {
-    flex: 1;
+  .lede {
     margin: 0;
-    color: #666;
+    color: var(--fg-2);
     font-size: 13px;
   }
-  .empty {
-    color: #888;
-    text-align: center;
-    padding: 32px;
+
+  .head-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
   }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--fg-1);
+    border-radius: var(--r-md);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 160ms var(--ease-out);
+    white-space: nowrap;
+  }
+  .btn.sm {
+    padding: 3px 9px;
+    font-size: 11px;
+    border-radius: var(--r-sm);
+  }
+  .btn.ghost:hover {
+    background: var(--bg-3);
+    color: var(--fg-0);
+  }
+  .btn.danger { color: var(--danger); }
+  .btn.danger:hover {
+    background: oklch(0.70 0.22 25 / 0.15);
+    border-color: oklch(0.70 0.22 25 / 0.4);
+  }
+
+  /* Stats strip */
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .stat {
+    background: var(--bg-1);
+    border: 1px solid var(--line-1);
+    border-radius: var(--r-lg);
+    padding: 10px 12px;
+    box-shadow: var(--inner-top);
+  }
+  .stat-label {
+    font-size: 10px;
+    color: var(--fg-3);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    font-weight: 600;
+  }
+  .stat-value {
+    font-size: 18px;
+    font-weight: 600;
+    margin-top: 4px;
+    color: var(--fg-0);
+    font-family: var(--font-display);
+    letter-spacing: -0.01em;
+  }
+  .stat-value.accent { color: oklch(0.85 0.16 200); }
+
+  /* Search */
+  .search {
+    position: relative;
+    margin-bottom: 12px;
+  }
+  .search-icon {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--fg-3);
+    display: flex;
+  }
+  .search input {
+    width: 100%;
+    height: 36px;
+    padding: 0 12px 0 34px;
+    background: var(--bg-0);
+    border: 1px solid var(--line-2);
+    border-radius: var(--r-md);
+    color: var(--fg-0);
+    font-family: inherit;
+    font-size: 13px;
+    outline: none;
+    transition: border-color 160ms, box-shadow 160ms;
+  }
+  .search input:focus {
+    border-color: var(--accent-violet);
+    box-shadow: 0 0 0 3px oklch(0.68 0.20 295 / 0.18);
+  }
+
+  .empty {
+    padding: 48px 24px;
+    text-align: center;
+    color: var(--fg-3);
+    background: var(--bg-1);
+    border: 1px dashed var(--line-2);
+    border-radius: var(--r-lg);
+    font-size: 13px;
+  }
+
+  /* List */
   .list {
     list-style: none;
     padding: 0;
     margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
   .entry {
-    border: 1px solid #e0e0e0;
-    border-radius: 8px;
-    padding: 10px 12px;
-    margin: 8px 0;
-    background: #fafafa;
+    background: var(--bg-1);
+    border: 1px solid var(--line-1);
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    box-shadow: var(--inner-top);
+    transition: border-color 200ms var(--ease-out), background 200ms var(--ease-out);
   }
-  .meta {
+  .entry.open {
+    border-color: var(--line-2);
+  }
+
+  .row {
     display: flex;
-    gap: 8px;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    cursor: pointer;
+    transition: background 140ms var(--ease-out);
+  }
+  .row:hover { background: var(--bg-2); }
+  .entry.open .row { background: var(--bg-2); }
+
+  .preview {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    color: var(--fg-0);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .preview.wrap {
+    white-space: normal;
+    color: var(--fg-1);
+  }
+
+  .meta-cell {
     font-size: 11px;
-    color: #888;
-    margin-bottom: 6px;
+    color: var(--fg-3);
+    flex-shrink: 0;
   }
-  .preset {
-    background: #e8e8e8;
-    padding: 1px 6px;
-    border-radius: 999px;
+  .meta-cell.mono { font-family: var(--font-mono); }
+  .meta-cell.cost { color: var(--fg-2); }
+  .meta-cell.relative {
+    min-width: 70px;
+    text-align: right;
   }
-  .duration {
-    color: #666;
+
+  .caret {
+    color: var(--fg-3);
+    display: flex;
+    transition: transform 160ms var(--ease-out);
   }
-  .bytes {
-    color: #666;
-    font-variant-numeric: tabular-nums;
-    cursor: help;
+  .caret.open { transform: rotate(180deg); }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    background: oklch(1 0 0 / 0.06);
+    color: var(--fg-2);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
-  .cost {
-    margin-left: auto;
-    background: #f0f7ff;
-    color: #2266aa;
-    padding: 1px 8px;
-    border-radius: 999px;
-    font-variant-numeric: tabular-nums;
-    cursor: help;
+  .badge.accent {
+    background: oklch(0.68 0.20 295 / 0.18);
+    color: oklch(0.82 0.20 295);
   }
-  .total {
-    margin-left: 12px;
-    background: #f0f7ff;
-    color: #2266aa;
-    padding: 1px 8px;
-    border-radius: 999px;
-    font-variant-numeric: tabular-nums;
+
+  /* Expanded details */
+  .details {
+    padding: 14px 16px 16px;
+    border-top: 1px solid var(--line-1);
+    background: oklch(0.14 0.02 270);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
   }
-  .block {
-    margin-top: 6px;
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
   }
+
+  .block { display: flex; flex-direction: column; gap: 6px; }
   .block-head {
     display: flex;
     align-items: center;
-    gap: 6px;
-    margin-bottom: 2px;
+    justify-content: space-between;
+    gap: 8px;
   }
-  .label {
-    font-size: 11px;
-    color: #888;
+  .block-label {
+    font-size: 10px;
+    color: var(--fg-3);
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.06em;
+    font-weight: 600;
   }
-  .copy-btn {
-    margin-left: auto;
-    padding: 2px 8px;
-    font-size: 11px;
+  .block-actions {
+    display: flex;
+    gap: 4px;
   }
   .text {
     font-size: 13px;
+    color: var(--fg-0);
+    line-height: 1.6;
     white-space: pre-wrap;
     word-break: break-word;
   }
-  .raw {
-    color: #555;
+  .text.raw {
+    font-size: 12px;
+    color: var(--fg-2);
     font-style: italic;
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-size: 12px;
-  }
-  .actions {
-    margin-top: 6px;
-    display: flex;
-    gap: 6px;
-  }
-  button {
-    padding: 4px 10px;
-    border: 1px solid #ccc;
-    background: white;
-    border-radius: 4px;
-    cursor: pointer;
-    font-size: 12px;
-  }
-  button:hover {
-    background: #f0f0f0;
-  }
-  button.danger {
-    color: #c33;
-    border-color: #d99;
-  }
-  button.danger:hover {
-    background: #fdd;
   }
 </style>
