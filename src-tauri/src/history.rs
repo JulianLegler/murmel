@@ -1,3 +1,4 @@
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -50,28 +51,49 @@ pub struct CostInfo {
     pub context_chars: u32,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct HistoryFile {
-    entries: Vec<HistoryEntry>,
-}
-
+/// SQLite-backed dictation history. Replaces an earlier rolling-200-entry
+/// JSON file; legacy `history.json` is auto-migrated on first open.
 pub struct HistoryStore {
-    path: PathBuf,
-    inner: Mutex<HistoryFile>,
+    conn: Mutex<Connection>,
 }
 
 impl HistoryStore {
     pub fn open() -> anyhow::Result<Self> {
-        let path = Self::file_path()?;
-        let inner = if path.exists() {
-            let raw = std::fs::read_to_string(&path)?;
-            serde_json::from_str(&raw).unwrap_or_default()
-        } else {
-            HistoryFile::default()
-        };
+        let dir = data_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("history.db");
+        let json_path = dir.join("history.json");
+        Self::open_at(&db_path, Some(&json_path))
+    }
+
+    /// Open (and create + migrate) a history store at an explicit path. The
+    /// `legacy_json` argument lets callers point at an old file to import; if
+    /// it's `None` the import step is skipped. Used by tests.
+    pub fn open_at(db_path: &Path, legacy_json: Option<&Path>) -> anyhow::Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        // WAL mode lets readers run concurrently with the single writer and
+        // gives durable writes without an O(file) fsync per transaction.
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        Self::apply_schema(&conn)?;
+
+        // One-shot migration: if the legacy JSON still exists and the DB is
+        // empty, pull every entry into the DB inside a transaction, then
+        // rename the JSON to `.migrated` so we never re-import on the next
+        // boot. Renaming (not deleting) keeps an obvious recovery copy.
+        if let Some(json_path) = legacy_json {
+            if json_path.exists() && row_count(&conn)? == 0 {
+                if let Err(e) = migrate_from_json(&conn, json_path) {
+                    tracing::warn!(error = %e, "history JSON migration failed; leaving file in place");
+                }
+            }
+        }
+
         Ok(Self {
-            path,
-            inner: Mutex::new(inner),
+            conn: Mutex::new(conn),
         })
     }
 
@@ -100,49 +122,182 @@ impl HistoryStore {
             context_used: cost.context_used,
             context_chars: cost.context_chars,
         };
-        let mut inner = self.inner.lock().unwrap();
-        inner.entries.push(entry);
-        if let Err(e) = self.persist(&inner) {
-            tracing::warn!(error = %e, "history persist failed");
+        let conn = self.conn.lock().unwrap();
+        if let Err(e) = insert_one(&conn, &entry) {
+            tracing::warn!(error = %e, "history insert failed");
         }
     }
 
     pub fn snapshot(&self) -> Vec<HistoryEntry> {
-        let inner = self.inner.lock().unwrap();
-        let mut v = inner.entries.clone();
-        v.reverse(); // newest first
-        v
+        let conn = self.conn.lock().unwrap();
+        match select_all(&conn) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "history snapshot failed");
+                Vec::new()
+            }
+        }
     }
 
     pub fn clear(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.entries.clear();
-        if let Err(e) = self.persist(&inner) {
-            tracing::warn!(error = %e, "history clear persist failed");
+        let conn = self.conn.lock().unwrap();
+        if let Err(e) = conn.execute("DELETE FROM history", []) {
+            tracing::warn!(error = %e, "history clear failed");
         }
     }
 
     pub fn delete(&self, id: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.entries.retain(|e| e.id != id);
-        if let Err(e) = self.persist(&inner) {
-            tracing::warn!(error = %e, "history delete persist failed");
+        let conn = self.conn.lock().unwrap();
+        if let Err(e) = conn.execute("DELETE FROM history WHERE id = ?1", params![id]) {
+            tracing::warn!(error = %e, "history delete failed");
         }
     }
 
-    fn persist(&self, inner: &HistoryFile) -> anyhow::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(inner)?;
-        std::fs::write(&self.path, json)?;
-        Ok(())
+    fn apply_schema(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS history (
+                id                   TEXT PRIMARY KEY,
+                timestamp            INTEGER NOT NULL,
+                raw                  TEXT NOT NULL,
+                final_text           TEXT NOT NULL,
+                preset_name          TEXT,
+                audio_seconds        REAL NOT NULL DEFAULT 0,
+                stt_cost_usd         REAL NOT NULL DEFAULT 0,
+                stt_model            TEXT,
+                refine_model         TEXT,
+                refine_input_tokens  INTEGER,
+                refine_output_tokens INTEGER,
+                refine_cost_usd      REAL,
+                bytes_sent           INTEGER NOT NULL DEFAULT 0,
+                bytes_received       INTEGER NOT NULL DEFAULT 0,
+                context_used         INTEGER NOT NULL DEFAULT 0,
+                context_chars        INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_timestamp
+                ON history(timestamp DESC);
+            "#,
+        )
+    }
+}
+
+fn data_dir() -> anyhow::Result<PathBuf> {
+    let base = dirs::data_dir().ok_or_else(|| anyhow::anyhow!("no APPDATA"))?;
+    Ok(base.join("whisper"))
+}
+
+fn row_count(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+}
+
+fn insert_one(conn: &Connection, e: &HistoryEntry) -> rusqlite::Result<()> {
+    conn.execute(
+        r#"INSERT OR REPLACE INTO history (
+            id, timestamp, raw, final_text, preset_name,
+            audio_seconds, stt_cost_usd, stt_model,
+            refine_model, refine_input_tokens, refine_output_tokens, refine_cost_usd,
+            bytes_sent, bytes_received, context_used, context_chars
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"#,
+        params![
+            e.id,
+            e.timestamp as i64,
+            e.raw,
+            e.final_text,
+            e.preset_name,
+            e.audio_seconds as f64,
+            e.stt_cost_usd as f64,
+            e.stt_model,
+            e.refine_model,
+            e.refine_input_tokens,
+            e.refine_output_tokens,
+            e.refine_cost_usd.map(|v| v as f64),
+            e.bytes_sent as i64,
+            e.bytes_received as i64,
+            e.context_used as i32,
+            e.context_chars as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+fn select_all(conn: &Connection) -> rusqlite::Result<Vec<HistoryEntry>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT
+            id, timestamp, raw, final_text, preset_name,
+            audio_seconds, stt_cost_usd, stt_model,
+            refine_model, refine_input_tokens, refine_output_tokens, refine_cost_usd,
+            bytes_sent, bytes_received, context_used, context_chars
+          FROM history
+          ORDER BY timestamp DESC, id DESC"#,
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(HistoryEntry {
+            id: r.get(0)?,
+            timestamp: r.get::<_, i64>(1)? as u64,
+            raw: r.get(2)?,
+            final_text: r.get(3)?,
+            preset_name: r.get(4)?,
+            audio_seconds: r.get::<_, f64>(5)? as f32,
+            stt_cost_usd: r.get::<_, f64>(6)? as f32,
+            stt_model: r.get(7)?,
+            refine_model: r.get(8)?,
+            refine_input_tokens: r
+                .get::<_, Option<i64>>(9)?
+                .map(|v| v as u32),
+            refine_output_tokens: r
+                .get::<_, Option<i64>>(10)?
+                .map(|v| v as u32),
+            refine_cost_usd: r
+                .get::<_, Option<f64>>(11)?
+                .map(|v| v as f32),
+            bytes_sent: r.get::<_, i64>(12)? as u64,
+            bytes_received: r.get::<_, i64>(13)? as u64,
+            context_used: r.get::<_, i32>(14)? != 0,
+            context_chars: r.get::<_, i64>(15)? as u32,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+}
+
+/// Imports `history.json` (the rolling JSON store used before the SQLite
+/// migration) and renames it to `history.json.migrated` on success. Older
+/// versions of the file might be missing some fields; the `#[serde(default)]`
+/// attributes on `HistoryEntry` cover that.
+fn migrate_from_json(conn: &Connection, json_path: &Path) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct LegacyFile {
+        #[serde(default)]
+        entries: Vec<HistoryEntry>,
+    }
+    let raw = std::fs::read_to_string(json_path)?;
+    let file: LegacyFile = serde_json::from_str(&raw)?;
+    let count = file.entries.len();
+    if count == 0 {
+        // Empty file — still rename to avoid re-checking on every boot.
+        let _ = std::fs::rename(
+            json_path,
+            json_path.with_extension("json.migrated"),
+        );
+        return Ok(());
     }
 
-    fn file_path() -> anyhow::Result<PathBuf> {
-        let base = dirs::data_dir().ok_or_else(|| anyhow::anyhow!("no APPDATA"))?;
-        Ok(base.join("whisper").join("history.json"))
+    // Single transaction so 200+ inserts are one fsync.
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| anyhow::anyhow!("begin tx: {e}"))?;
+    for entry in &file.entries {
+        insert_one(&tx, entry)?;
     }
+    tx.commit()?;
+    tracing::info!(imported = count, "migrated history.json into SQLite");
+
+    // Rename rather than delete — keep the old file as an obvious backup
+    // until the user (or a future cleanup pass) removes it.
+    if let Err(e) = std::fs::rename(json_path, json_path.with_extension("json.migrated"))
+    {
+        tracing::warn!(error = %e, "post-migration rename failed");
+    }
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -155,4 +310,95 @@ fn now_secs() -> u64 {
 #[allow(dead_code)]
 pub fn data_dir_for_test() -> Option<&'static Path> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn open_temp() -> (TempDir, HistoryStore) {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("history.db");
+        let store = HistoryStore::open_at(&db, None).unwrap();
+        (dir, store)
+    }
+
+    fn cost(audio: f32, stt: f32) -> CostInfo {
+        CostInfo {
+            audio_seconds: audio,
+            stt_cost_usd: stt,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn append_and_snapshot_round_trips() {
+        let (_d, s) = open_temp();
+        s.append("hello".into(), "Hello.".into(), Some("Default".into()), cost(1.0, 0.001));
+        s.append("world".into(), "World!".into(), None, cost(2.0, 0.002));
+        let entries = s.snapshot();
+        assert_eq!(entries.len(), 2);
+        // Newest first; with same-second timestamps the secondary id-DESC
+        // ordering keeps the output deterministic.
+        assert!(entries.iter().any(|e| e.final_text == "World!"));
+        assert!(entries.iter().any(|e| e.preset_name.as_deref() == Some("Default")));
+    }
+
+    #[test]
+    fn no_cap_keeps_arbitrarily_many_entries() {
+        let (_d, s) = open_temp();
+        for i in 0..500 {
+            s.append(format!("r{i}"), format!("f{i}"), None, CostInfo::default());
+        }
+        assert_eq!(s.snapshot().len(), 500);
+    }
+
+    #[test]
+    fn delete_removes_only_target() {
+        let (_d, s) = open_temp();
+        s.append("a".into(), "a".into(), None, CostInfo::default());
+        s.append("b".into(), "b".into(), None, CostInfo::default());
+        let snap = s.snapshot();
+        let target = &snap[0];
+        s.delete(&target.id);
+        let after = s.snapshot();
+        assert_eq!(after.len(), 1);
+        assert!(after.iter().all(|e| e.id != target.id));
+    }
+
+    #[test]
+    fn clear_empties_table() {
+        let (_d, s) = open_temp();
+        s.append("a".into(), "a".into(), None, CostInfo::default());
+        s.append("b".into(), "b".into(), None, CostInfo::default());
+        s.clear();
+        assert_eq!(s.snapshot().len(), 0);
+    }
+
+    #[test]
+    fn migrates_legacy_json_and_renames_file() {
+        let dir = TempDir::new().unwrap();
+        let json = dir.path().join("history.json");
+        let db = dir.path().join("history.db");
+        // Minimal legacy payload — older fields only, exercising serde
+        // defaults for everything we added later.
+        let payload = r#"{"entries":[
+            {"id":"a","timestamp":1700000000,"raw":"r","final_text":"f","preset_name":null}
+        ]}"#;
+        std::fs::write(&json, payload).unwrap();
+
+        let store = HistoryStore::open_at(&db, Some(&json)).unwrap();
+        let snap = store.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].final_text, "f");
+
+        // Original file has been renamed; second open is a no-op import.
+        assert!(!json.exists());
+        assert!(dir.path().join("history.json.migrated").exists());
+
+        drop(store);
+        let store2 = HistoryStore::open_at(&db, Some(&json)).unwrap();
+        assert_eq!(store2.snapshot().len(), 1);
+    }
 }
