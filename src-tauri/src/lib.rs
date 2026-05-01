@@ -220,7 +220,7 @@ async fn show_settings_window(app: tauri::AppHandle) -> Result<(), String> {
         let _ = w.set_focus();
     } else {
         WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("/".into()))
-            .title("Whisper")
+            .title("Murmur")
             .inner_size(800.0, 600.0)
             .build()
             .map_err(|e| e.to_string())?;
@@ -649,7 +649,7 @@ pub fn run() {
                 "overlay",
                 WebviewUrl::App("overlay".into()),
             )
-            .title("Whisper Overlay")
+            .title("Murmur Overlay")
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
@@ -698,7 +698,7 @@ pub fn run() {
                 "tray",
                 WebviewUrl::App("tray".into()),
             )
-            .title("Whisper Tray")
+            .title("Murmur Tray")
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
@@ -784,7 +784,7 @@ pub fn run() {
                 // Right-click keeps the native menu (Windows convention);
                 // left-click is handled below to show the styled popover.
                 .show_menu_on_left_click(false)
-                .tooltip("Whisper")
+                .tooltip("Murmur")
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -815,7 +815,7 @@ pub fn run() {
                                 "main",
                                 WebviewUrl::App("/".into()),
                             )
-                            .title("Whisper")
+                            .title("Murmur")
                             .inner_size(800.0, 600.0)
                             .build();
                         }

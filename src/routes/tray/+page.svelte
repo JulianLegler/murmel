@@ -110,7 +110,7 @@
       <span></span><span></span><span></span>
     </div>
     <div class="head-meta">
-      <div class="title">Whisper</div>
+      <div class="title">Murmur</div>
       <div class="status">
         <span class="status-dot" aria-hidden="true"></span>
         <span class="status-text">
@@ -173,7 +173,7 @@
       <span>View history</span>
     </button>
     <button class="action danger" onclick={quit}>
-      <span>Quit Whisper</span>
+      <span>Quit Murmur</span>
     </button>
   </nav>
 </div>

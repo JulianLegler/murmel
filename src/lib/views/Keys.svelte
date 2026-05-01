@@ -31,7 +31,7 @@
 
 <p class="lede">
   Stored encrypted in your Windows Credential Manager. Audio and prompts are sent
-  directly to the provider you choose — Whisper has no servers in between.
+  directly to the provider you choose — Murmur has no servers in between.
 </p>
 
 <section class="card">
@@ -45,7 +45,7 @@
           <span class="badge">Not connected</span>
         {/if}
       </div>
-      <div class="desc">Required — Whisper uses this for transcription and (without OpenRouter) for refinement.</div>
+      <div class="desc">Required — Murmur uses this for transcription and (without OpenRouter) for refinement.</div>
       <div class="link-row">
         <span>Get your key at</span>
         <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer">

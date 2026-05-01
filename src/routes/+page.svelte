@@ -72,7 +72,7 @@
         <div class="logo" aria-hidden="true">
           <span></span><span></span><span></span>
         </div>
-        <span class="wordmark">Whisper</span>
+        <span class="wordmark">Murmur</span>
       </div>
       <nav class="nav">
         {#each navItems as item (item.id)}
