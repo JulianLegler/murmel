@@ -7,9 +7,16 @@
   import Keys from "$lib/views/Keys.svelte";
   import Presets from "$lib/views/Presets.svelte";
   import History from "$lib/views/History.svelte";
+  import Analytics from "$lib/views/Analytics.svelte";
   import FirstRun from "$lib/views/FirstRun.svelte";
 
-  type Tab = "dashboard" | "general" | "keys" | "presets" | "history";
+  type Tab =
+    | "dashboard"
+    | "general"
+    | "keys"
+    | "presets"
+    | "history"
+    | "analytics";
 
   let tab = $state<Tab>("dashboard");
   let settings = $state<Settings | null>(null);
@@ -41,6 +48,7 @@
     { id: "keys", label: "API Keys", icon: "key" },
     { id: "presets", label: "Presets", icon: "layers" },
     { id: "history", label: "History", icon: "history" },
+    { id: "analytics", label: "Usage & cost", icon: "chart" },
   ];
 
   const tabTitles: Record<Tab, string> = {
@@ -49,6 +57,7 @@
     keys: "API Keys",
     presets: "Presets",
     history: "History",
+    analytics: "Usage & cost",
   };
 </script>
 
@@ -97,6 +106,10 @@
                   <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.3" />
                   <path d="M8 5V8L10 9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
                 </svg>
+              {:else if item.icon === "chart"}
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                  <path d="M2 13V3M2 13H14M5 10V8M8 10V5M11 10V7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                </svg>
               {/if}
             </span>
             <span>{item.label}</span>
@@ -118,8 +131,10 @@
           <Keys />
         {:else if tab === "presets"}
           <Presets bind:settings={settings} onchange={save} />
-        {:else}
+        {:else if tab === "history"}
           <History />
+        {:else}
+          <Analytics />
         {/if}
       </div>
     </section>
