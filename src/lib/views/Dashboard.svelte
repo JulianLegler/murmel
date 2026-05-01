@@ -161,7 +161,7 @@
     <header class="card-head">
       <div>
         <div class="card-title">Activity</div>
-        <div class="card-sub">Last 14 days · {entries.length === 200 ? "showing latest 200 dictations" : `${entries.length} dictations on record`}</div>
+        <div class="card-sub">Last 14 days · {entries.length} dictation{entries.length === 1 ? "" : "s"} on record</div>
       </div>
     </header>
     <div class="chart">

@@ -140,11 +140,6 @@
 {:else}
   <header class="head">
     <p class="lede">{monthLabel(now)} usage and forecast.</p>
-    {#if entries.length === 200}
-      <span class="warn-chip" title="History keeps the most recent 200 dictations only — older months may appear lower than they actually were.">
-        ⚠ 200-entry window
-      </span>
-    {/if}
   </header>
 
   <!-- Top tiles: month-to-date + forecast + last month -->
@@ -280,15 +275,6 @@
     margin: 0;
     color: var(--fg-2);
     font-size: 13px;
-  }
-  .warn-chip {
-    font-size: 11px;
-    padding: 3px 9px;
-    border-radius: var(--r-pill);
-    background: oklch(0.82 0.16 80 / 0.18);
-    color: oklch(0.88 0.16 80);
-    cursor: help;
-    flex-shrink: 0;
   }
   .loading {
     padding: 48px 24px;

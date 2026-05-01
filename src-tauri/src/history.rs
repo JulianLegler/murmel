@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use uuid::Uuid;
 
-const MAX_ENTRIES: usize = 200;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: String,
@@ -104,10 +102,6 @@ impl HistoryStore {
         };
         let mut inner = self.inner.lock().unwrap();
         inner.entries.push(entry);
-        let len = inner.entries.len();
-        if len > MAX_ENTRIES {
-            inner.entries.drain(0..(len - MAX_ENTRIES));
-        }
         if let Err(e) = self.persist(&inner) {
             tracing::warn!(error = %e, "history persist failed");
         }
