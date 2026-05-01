@@ -70,17 +70,27 @@ impl Stt {
     }
 
     pub async fn transcribe(&self, wav: Vec<u8>) -> Result<String, SttError> {
-        self.transcribe_with_retries(wav, 2).await
+        self.transcribe_with_prompt(wav, None).await
+    }
+
+    pub async fn transcribe_with_prompt(
+        &self,
+        wav: Vec<u8>,
+        prompt: Option<&str>,
+    ) -> Result<String, SttError> {
+        let prompt_owned = prompt.map(|s| s.to_string());
+        self.transcribe_with_retries(wav, prompt_owned, 2).await
     }
 
     async fn transcribe_with_retries(
         &self,
         wav: Vec<u8>,
+        prompt: Option<String>,
         max_retries: u32,
     ) -> Result<String, SttError> {
         let mut attempt = 0u32;
         loop {
-            match self.transcribe_once(wav.clone()).await {
+            match self.transcribe_once(wav.clone(), prompt.as_deref()).await {
                 Ok(t) => return Ok(t),
                 Err(SttError::Auth) => return Err(SttError::Auth),
                 Err(SttError::RateLimited) if attempt < 1 => {
@@ -101,7 +111,11 @@ impl Stt {
         }
     }
 
-    async fn transcribe_once(&self, wav: Vec<u8>) -> Result<String, SttError> {
+    async fn transcribe_once(
+        &self,
+        wav: Vec<u8>,
+        prompt: Option<&str>,
+    ) -> Result<String, SttError> {
         let key = self.resolve_key()?;
         let url = format!("{}/v1/audio/transcriptions", self.cfg.base_url);
         let mut form = reqwest::multipart::Form::new()
@@ -115,6 +129,11 @@ impl Stt {
             );
         if let Some(lang) = &self.cfg.language {
             form = form.text("language", lang.clone());
+        }
+        if let Some(p) = prompt {
+            if !p.trim().is_empty() {
+                form = form.text("prompt", p.to_string());
+            }
         }
         let resp = self
             .client
@@ -217,6 +236,53 @@ mod tests {
             stt.transcribe(vec![0u8; 16]).await,
             Err(SttError::RateLimited)
         ));
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn prompt_is_sent_in_multipart_when_some() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/audio/transcriptions")
+            .match_body(mockito::Matcher::Regex(
+                r#"name="prompt"[\s\S]+Tom Schöninger"#.into(),
+            ))
+            .with_status(200)
+            .with_body(r#"{"text":"hi"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let stt = Stt::new(cfg(s.url()));
+        let _ = stt
+            .transcribe_with_prompt(vec![0u8; 16], Some("Tom Schöninger"))
+            .await
+            .unwrap();
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn prompt_omitted_when_none() {
+        let mut s = Server::new_async().await;
+        // match_request gives us the full Request so we can assert the body
+        // does NOT contain a `name="prompt"` part — guards against a regression
+        // where `None` silently forwards an empty or stale prompt.
+        let m = s
+            .mock("POST", "/v1/audio/transcriptions")
+            .match_request(|req| {
+                req.utf8_lossy_body()
+                    .map(|b| !b.contains(r#"name="prompt""#))
+                    .unwrap_or(false)
+            })
+            .with_status(200)
+            .with_body(r#"{"text":"hi"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let stt = Stt::new(cfg(s.url()));
+        let _ = stt
+            .transcribe_with_prompt(vec![0u8; 16], None)
+            .await
+            .unwrap();
         m.assert_async().await;
     }
 }

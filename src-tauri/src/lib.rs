@@ -5,6 +5,8 @@ mod secrets;
 mod stt;
 mod refine;
 mod audio;
+mod context;
+mod ctrlc_watch;
 mod inject;
 mod hotkey;
 mod history;
@@ -181,8 +183,25 @@ async fn set_active_preset(
     Ok(())
 }
 
+#[tauri::command]
+fn clear_context(
+    store: tauri::State<'_, Arc<crate::context::ContextStore>>,
+    app: tauri::AppHandle,
+) {
+    store.clear();
+    let _ = app.emit("context_cleared", ());
+}
+
+#[tauri::command]
+fn get_context_preview(
+    store: tauri::State<'_, Arc<crate::context::ContextStore>>,
+) -> Option<crate::context::ContextPreview> {
+    store.peek()
+}
+
 const OVERLAY_W: f64 = 340.0;
 const OVERLAY_W_MAX: f64 = 1200.0;
+const OVERLAY_W_MIN: f64 = 40.0;
 const OVERLAY_FULL_H: f64 = 240.0;
 const OVERLAY_PILL_H: f64 = 50.0;
 const OVERLAY_BOTTOM_GAP: f64 = 40.0;
@@ -252,7 +271,7 @@ async fn set_overlay_width(app: tauri::AppHandle, width: f64) -> Result<(), Stri
         return Ok(());
     };
     let scale = overlay.scale_factor().unwrap_or(1.0);
-    let target_logical = width.clamp(OVERLAY_W, OVERLAY_W_MAX);
+    let target_logical = width.clamp(OVERLAY_W_MIN, OVERLAY_W_MAX);
     let target_phys = (target_logical * scale).round() as i32;
 
     let cur_pos = overlay
@@ -264,9 +283,34 @@ async fn set_overlay_width(app: tauri::AppHandle, width: f64) -> Result<(), Stri
     if (cur_size.width as i32 - target_phys).abs() < 2 {
         return Ok(());
     }
-    // Keep the pill horizontally centered: shift x so the center stays put.
-    let dx = (cur_size.width as i32 - target_phys) / 2;
-    let new_x = cur_pos.x + dx;
+    // Re-derive x from the monitor center each call rather than shifting
+    // from cur_pos by half the delta. The latter accumulates a 0.5 px
+    // truncation error per frame; over a 240 ms 60 fps animation the pill
+    // visibly drifts off-center.
+    let monitors = overlay
+        .available_monitors()
+        .map_err(|e| format!("available_monitors: {e}"))?;
+    let cur_center_x = cur_pos.x as f64 + cur_size.width as f64 / 2.0;
+    let cur_center_y = cur_pos.y as f64 + cur_size.height as f64 / 2.0;
+    let monitor = monitors
+        .iter()
+        .find(|m| {
+            let p = m.position();
+            let s = m.size();
+            let x_min = p.x as f64;
+            let y_min = p.y as f64;
+            let x_max = x_min + s.width as f64;
+            let y_max = y_min + s.height as f64;
+            cur_center_x >= x_min
+                && cur_center_x < x_max
+                && cur_center_y >= y_min
+                && cur_center_y < y_max
+        })
+        .or_else(|| monitors.first())
+        .ok_or_else(|| "no monitor found".to_string())?;
+    let m_pos = monitor.position();
+    let m_size = monitor.size();
+    let new_x = m_pos.x + (m_size.width as i32 - target_phys) / 2;
     let new_y = cur_pos.y;
     let new_h = cur_size.height as i32;
 
@@ -402,8 +446,12 @@ pub fn run() {
 
     let initial_hotkey = settings.hotkey.clone();
 
+    let context_store: Arc<crate::context::ContextStore> =
+        Arc::new(crate::context::ContextStore::new());
+
     tauri::Builder::default()
         .manage(state)
+        .manage(context_store.clone())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .invoke_handler(tauri::generate_handler![
@@ -418,7 +466,9 @@ pub fn run() {
             delete_history_entry,
             clear_history,
             set_overlay_expanded,
-            set_overlay_width
+            set_overlay_width,
+            clear_context,
+            get_context_preview
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -616,6 +666,87 @@ pub fn run() {
                 });
             }
 
+            // --- Doppel-Ctrl+C context capture ---
+            let capture_enabled = settings_arc.blocking_lock().context_capture_enabled;
+            if capture_enabled {
+                let (ctrlc_tx, mut ctrlc_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<crate::ctrlc_watch::CtrlCEvent>();
+                let mut hook_ok = false;
+                match crate::ctrlc_watch::CtrlCWatch::start(ctrlc_tx, recording_state.clone()) {
+                    Ok(watch) => {
+                        // Keep the watch alive for the lifetime of the app — drop happens on shutdown.
+                        std::mem::forget(watch);
+                        tracing::info!("ctrlc_watch installed");
+                        hook_ok = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = ?e, "ctrlc_watch failed to install");
+                    }
+                }
+
+                if hook_ok {
+                    let ctx_store_for_task = context_store.clone();
+                    let app_handle_for_task = app_handle.clone();
+                    std::thread::spawn(move || {
+                        // enable_all() is load-bearing: the time driver powers
+                        // tokio::time::sleep for the 60 ms grace delay, and
+                        // the blocking pool (present on enabled runtimes) is
+                        // required for the spawn_blocking clipboard read.
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("ctrlc drain runtime");
+                        rt.block_on(async move {
+                            while let Some(crate::ctrlc_watch::CtrlCEvent::DoubleTap) = ctrlc_rx.recv().await {
+                                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                                let read = tokio::task::spawn_blocking(|| {
+                                    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+                                    cb.get_text().map_err(|e| e.to_string())
+                                })
+                                .await;
+                                let text = match read {
+                                    Ok(Ok(t)) => t,
+                                    Ok(Err(e)) => {
+                                        tracing::info!(error = %e, "ctrlc_watch: clipboard read failed");
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "ctrlc_watch: spawn_blocking panicked");
+                                        continue;
+                                    }
+                                };
+                                if text.trim().is_empty() {
+                                    tracing::info!("ctrlc_watch: clipboard had no text — no capture");
+                                    continue;
+                                }
+                                #[cfg(windows)]
+                                // SAFETY: GetForegroundWindow has no
+                                // preconditions and is safe to call from any
+                                // thread per MSDN; returns a valid-or-null
+                                // HWND.
+                                let hwnd = unsafe {
+                                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as i64
+                                };
+                                #[cfg(not(windows))]
+                                let hwnd: i64 = 0;
+
+                                let chars = text.chars().count();
+                                let captured = crate::context::CapturedContext {
+                                    text,
+                                    captured_at: std::time::Instant::now(),
+                                    source_window: hwnd,
+                                };
+                                ctx_store_for_task.set(captured);
+                                tracing::info!(chars, "ctrlc_watch: context captured");
+                                let preview = ctx_store_for_task.peek();
+                                let _ = app_handle_for_task.emit("context_captured", &preview);
+                            }
+                        });
+                    });
+                }
+            }
+            // --- end Doppel-Ctrl+C ---
+
             let dispatcher_for_cb = dispatcher.clone();
             let esc_state_for_cb = esc_state.clone();
             let cancel_slot_for_cb = cancel_slot.clone();
@@ -626,6 +757,7 @@ pub fn run() {
                 history.clone(),
                 secrets.clone(),
                 selection_prober,
+                context_store.clone(),
                 move |ev: PipelineEvent| {
                     use std::sync::atomic::Ordering;
                     let want_esc = match &ev {
@@ -646,7 +778,8 @@ pub fn run() {
                             recording_state.store(false, Ordering::Release);
                             Some(false)
                         }
-                        PipelineEvent::SelectionDetected { .. } => None,
+                        PipelineEvent::SelectionDetected { .. }
+                        | PipelineEvent::ContextConsumed => None,
                     };
                     if let Some(want) = want_esc {
                         let dispatcher = dispatcher_for_cb.clone();

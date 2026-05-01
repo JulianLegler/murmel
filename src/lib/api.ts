@@ -34,6 +34,8 @@ export type Settings = {
   auto_start: boolean;
   verbose_logging: boolean;
   paste_mode: PasteMode;
+  context_capture_enabled: boolean;
+  idle_minimize_timeout_ms: number;
   presets: PresetStore;
 };
 
@@ -52,6 +54,11 @@ export type HistoryEntry = {
   refine_cost_usd: number | null;
   bytes_sent: number;
   bytes_received: number;
+};
+
+export type ContextPreview = {
+  preview_60: string;
+  char_count: number;
 };
 
 export const api = {
@@ -73,4 +80,6 @@ export const api = {
     invoke<void>("set_overlay_expanded", { expanded }),
   setOverlayWidth: (width: number) =>
     invoke<void>("set_overlay_width", { width }),
+  clearContext: () => invoke<void>("clear_context"),
+  getContextPreview: () => invoke<ContextPreview | null>("get_context_preview"),
 };
