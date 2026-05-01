@@ -633,6 +633,26 @@
     backdrop-filter: blur(8px);
     display: flex;
     flex-direction: column;
+    /* Cap to the available space above the pill inside the fixed-height
+       (240px) overlay window so items past the top stay reachable via
+       scroll instead of being clipped by the window edge. */
+    max-height: 180px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+  }
+  .menu::-webkit-scrollbar {
+    width: 6px;
+  }
+  .menu::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .menu::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.2);
+    border-radius: 3px;
+  }
+  .menu::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.35);
   }
   .menu-item {
     background: transparent;
