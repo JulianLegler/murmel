@@ -35,13 +35,15 @@ pub enum PipelineEvent {
     ContextConsumed,
 }
 
-/// Rough Whisper API turnaround estimate. Empirically the API runs at
-/// ~5–10× realtime for short clips with a couple of seconds of fixed
-/// overhead per request; chunked uploads pay the overhead per chunk.
+/// Whisper API turnaround estimate. Empirical from production logs:
+/// whisper-1 runs ~10× realtime with ~1.2 s overhead per request;
+/// chunked uploads pay the overhead per chunk. The previous 0.18 / 1.5
+/// constants overshot reality by ~2×, so the progress bar only reached
+/// ~50% before the request actually completed and then snapped to 100%.
 fn estimate_transcribe_secs(audio_secs: f32, chunks: usize) -> f32 {
     let chunks = chunks.max(1) as f32;
-    let per_chunk_overhead = 1.5;
-    let realtime_factor = 0.18;
+    let per_chunk_overhead = 1.2;
+    let realtime_factor = 0.08;
     audio_secs * realtime_factor + chunks * per_chunk_overhead
 }
 
