@@ -205,7 +205,7 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Verbose logging</div>
-        <div class="row-hint">Writes detailed events to <code>%APPDATA%\whisper\logs\whisper.log</code>.</div>
+        <div class="row-hint">Writes detailed events to <code>%APPDATA%\murmur\logs\murmur.log</code>.</div>
       </div>
       <div class="row-control">
         <label class="toggle">

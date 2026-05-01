@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Whisper is a Windows-only push-to-talk dictation app: hold a global hotkey, speak, release; audio goes to OpenAI for transcription, optionally through an LLM refine step, and the text is pasted into the focused text field. Architecture and feature decisions are spec'd in `docs/superpowers/specs/2026-04-27-whisper-design.md` and the implementation plan in `docs/superpowers/plans/2026-04-27-whisper-implementation.md` — read those first when picking up new work.
+Murmur is a Windows-only push-to-talk dictation app: hold a global hotkey, speak, release; audio goes to OpenAI for transcription, optionally through an LLM refine step, and the text is pasted into the focused text field. (The repo and Cargo crate are still named `whisper`; the user-facing rebrand to "Murmur" lives in `productName`, window titles, icons, and the `%APPDATA%\murmur\` data dir.) Architecture and feature decisions are spec'd in `docs/superpowers/specs/2026-04-27-whisper-design.md` and the implementation plan in `docs/superpowers/plans/2026-04-27-whisper-implementation.md` — read those first when picking up new work.
 
 ## Commands
 
@@ -21,7 +21,7 @@ Whisper is a Windows-only push-to-talk dictation app: hold a global hotkey, spea
 
 The `--test-threads=1` matters for `stt::tests` because the retry tests use real `tokio::time::sleep` and step on each other's mockito servers when run in parallel.
 
-Logs land at `%APPDATA%\whisper\logs\whisper.log`. The dev terminal does NOT see Rust stderr — Tauri detaches it. When debugging "nothing is happening," always read the log file.
+Logs land at `%APPDATA%\murmur\logs\murmur.log`. The dev terminal does NOT see Rust stderr — Tauri detaches it. When debugging "nothing is happening," always read the log file.
 
 ## Architecture
 
@@ -34,7 +34,7 @@ Logs land at `%APPDATA%\whisper\logs\whisper.log`. The dev terminal does NOT see
 The pipeline is decomposed into focused single-responsibility modules wired together in `lib.rs`:
 
 - `presets` — `Preset` and `PresetStore` types + CRUD. Pure logic.
-- `settings` — `Settings` struct + JSON load/save with version checks. Includes `PasteMode` enum: `Clipboard`, `Streaming`, `Live`. Persisted to `%APPDATA%\whisper\config.json`.
+- `settings` — `Settings` struct + JSON load/save with version checks. Includes `PasteMode` enum: `Clipboard`, `Streaming`, `Live`. Persisted to `%APPDATA%\murmur\config.json`.
 - `secrets` — `SecretStore` trait. `KeyringStore` uses `keyring` crate's `windows-native` feature (the bare `keyring = "3"` ships a no-op store; the feature flag is load-bearing). `InMemoryStore` is the test fake.
 - `stt` — OpenAI Whisper API client with retry logic (mockito-tested). Reads the API key from a `SecretStore` on every call so UI changes don't require restart.
 - `refine` — OpenRouter chat-completions client. Has both a non-streaming `refine()` returning the full text + usage, and a streaming `refine_stream()` that yields content deltas via SSE for the Streaming paste mode. Falls back to OpenAI's chat endpoint with `gpt-4o-mini` if the OpenRouter key is missing.
@@ -43,7 +43,7 @@ The pipeline is decomposed into focused single-responsibility modules wired toge
 - `pricing` — Per-model rate tables. Whisper is per-minute; `gpt-4o-(mini-)transcribe` use the simplified per-minute rates from OpenAI's pricing page; chat models use per-1M-token rates.
 - `realtime` — OpenAI Realtime API (WebSocket) client for the `Live` paste mode: streams PCM16 audio to `wss://api.openai.com/v1/realtime?intent=transcription` and emits transcript deltas. Uses `server_vad` turn detection so deltas arrive while the user is still speaking.
 - `inject` — Two strategies: `inject()` saves clipboard → sets text → sends Ctrl+V → restores clipboard. `EnigoKeystroke::type_text()` types Unicode character-by-character for streaming/live modes. Both go through `Clipboard` and `Keystroke` traits so pipeline code is mockable.
-- `history` — Append-only log of dictations to `%APPDATA%\whisper\history.json` (rolling 200 entries). Each entry stores raw + final text, audio duration, costs (STT and refine separately), bytes sent/received, and the model used.
+- `history` — Append-only log of dictations to `%APPDATA%\murmur\history.json` (rolling 200 entries). Each entry stores raw + final text, audio duration, costs (STT and refine separately), bytes sent/received, and the model used.
 - `pipeline` — The orchestrator. `run_loop` holds an `ActiveRecording { rec, started, live: Option<LiveCtx> }` state and toggles on each non-debounced hotkey press. `process()` runs after a buffered (Clipboard / Streaming) recording: downsamples to 16 kHz mono → splits into ~10-min chunks at silence boundaries → transcribes each → branches on `paste_mode` to clipboard-paste or stream-type the text. Live mode bypasses `process()` entirely; `start_recording` opens the WebSocket and wires audio/event drains.
 
 ### Tauri-specific gotchas

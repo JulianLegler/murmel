@@ -1,4 +1,5 @@
 mod logging;
+mod migration;
 mod presets;
 mod settings;
 mod secrets;
@@ -553,8 +554,10 @@ fn spawn_cursor_passthrough_thread(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    migration::migrate_data_dir();
     let _ = logging::init(false);
-    tracing::info!("whisper starting");
+    tracing::info!("murmur starting");
+    migration::migrate_keyring();
     let cfg_path = Settings::config_path().expect("config path");
     let settings = Settings::load(&cfg_path).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "settings load failed, using defaults");

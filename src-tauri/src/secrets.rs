@@ -11,7 +11,7 @@ pub struct KeyringStore {
 impl KeyringStore {
     pub fn new() -> Self {
         Self {
-            service: "whisper".into(),
+            service: "murmur".into(),
         }
     }
 }

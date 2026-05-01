@@ -183,7 +183,7 @@ impl HistoryStore {
 
 fn data_dir() -> anyhow::Result<PathBuf> {
     let base = dirs::data_dir().ok_or_else(|| anyhow::anyhow!("no APPDATA"))?;
-    Ok(base.join("whisper"))
+    Ok(base.join("murmur"))
 }
 
 fn row_count(conn: &Connection) -> rusqlite::Result<i64> {

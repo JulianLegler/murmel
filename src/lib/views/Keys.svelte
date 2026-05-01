@@ -120,7 +120,7 @@
     <div class="callout-title">Your data stays yours</div>
     <div class="callout-body">
       Audio goes from your machine straight to the provider. Transcripts are stored locally
-      in <code>%APPDATA%\whisper\history.json</code> and never sync anywhere.
+      in <code>%APPDATA%\murmur\history.db</code> and never sync anywhere.
     </div>
   </div>
 </aside>
