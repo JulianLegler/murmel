@@ -559,7 +559,7 @@ Wait for the overlay to appear at the bottom of the screen.
 
 - [ ] **Step 2: Verify default behavior (3 s timeout)**
 
-Wait 3 seconds without interacting. Expected: the pill collapses to a small dark circle (~22 px). The Tauri window's outer width visibly shrinks too.
+Wait 3 seconds without interacting. Expected: text content fades out over ~140 ms, then the pill smoothly collapses horizontally to a small dark circle (~22 px) over ~240 ms with an 80 ms delay. The dot does a subtle scale "tuck" (1 → 1.12 → 1) as the pill closes around it. The whole sequence should feel smooth, not poppy. Tauri window's outer width visibly shrinks in step.
 
 - [ ] **Step 3: Verify click-through outside the circle**
 
@@ -567,7 +567,7 @@ Open a text editor (e.g. Notepad) so it covers the lower portion of the screen n
 
 - [ ] **Step 4: Verify hover expansion**
 
-Move the mouse over the small circle. Expected: the pill expands to its full size with status/mode/preset visible.
+Move the mouse over the small circle. Expected: the pill grows horizontally from the circle to full width over ~240 ms; text content fades in late (around the 100–240 ms mark) so it appears as the pill makes room. No popping.
 
 - [ ] **Step 5: Verify re-shrink after hover leaves**
 

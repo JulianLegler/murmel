@@ -25,9 +25,31 @@ When the overlay pill has been sitting in its `Ready` state for a configurable t
 ### Visual
 
 - Minimized pill: a single dark circle (~22 px outer diameter, sized to fit the existing `.dot` plus the pill's own padding/border-radius).
-- The `.dot` inside keeps its existing semantics: grey when ready, no animation. (No special "mini" pulse or color cue — feature is purely a footprint reduction, not a state indicator.)
-- `padding`, `gap`, and child elements (`status`, `mode-btn`, `preset-wrap`, `wave`, `progress`, `hint`) collapse via `display: none` so the pill collapses to its `.dot` plus padding.
-- Width / padding transitions over 200 ms ease for a smooth shrink. Hidden children swap via `display:none` (no fade) — acceptable because the swap happens during the width-collapse, not as a separate visible step.
+- The `.dot` inside keeps its existing semantics: grey when ready, no recording-pulse animation. A subtle one-shot scale "tuck" (1 → 1.12 → 1, 320 ms ease-out) plays when the pill enters the minimized state — gives the impression the dot absorbs the content rather than the content disappearing under it.
+- All status content (`status`, `mode-btn`, `preset-wrap`, `wave`, `progress`, `hint`) lives inside a `.content` wrapper next to the `.dot`. The wrapper is the animation target.
+
+### Animation timing
+
+The pill grows/shrinks horizontally from its center with content cross-fading. Two transitions run in parallel with different delays so opening and closing feel different but both smooth.
+
+**Going to minimized** (idle timeout fires):
+- `.content` opacity: `1 → 0` over 140 ms (no delay) — text fades first.
+- `.content` max-width: `<full> → 0` over 240 ms with 80 ms delay — pill collapses while/after fade.
+- `.pill` padding/gap: animate to mini state in parallel with max-width.
+
+**Going to expanded** (hover or activity):
+- `.pill` padding/gap and `.content` max-width animate from mini to full over 240 ms (no delay) — pill grows first.
+- `.content` opacity: `0 → 1` over 140 ms with 100 ms delay — content fades in late, after width has made room.
+
+Easing: `cubic-bezier(0.4, 0, 0.2, 1)` (Material standard) on every transition.
+
+The `.content` wrapper has `overflow: hidden` so its children are clipped during the width animation rather than wrapping or overflowing. `flex` layout inside the wrapper keeps the items in their original order with the existing `gap: 10px`.
+
+### Window resize during animation
+
+The Tauri window's outer width is driven by the existing `ResizeObserver` → `set_overlay_width` pipeline. During the CSS animation the wrapper's width changes each frame; ResizeObserver fires per layout pass; the Rust-side `SetWindowPos` call resizes the window in step. No Rust-side animation logic needed.
+
+Click-through follows the window, so it naturally tracks the visible pill throughout the animation.
 
 ### Re-expansion
 
