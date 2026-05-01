@@ -54,11 +54,17 @@ pub struct Settings {
     pub paste_mode: PasteMode,
     #[serde(default = "default_context_capture_enabled")]
     pub context_capture_enabled: bool,
+    #[serde(default = "default_idle_minimize_timeout_ms")]
+    pub idle_minimize_timeout_ms: u64,
     pub presets: crate::presets::PresetStore,
 }
 
 fn default_context_capture_enabled() -> bool {
     true
+}
+
+fn default_idle_minimize_timeout_ms() -> u64 {
+    3000
 }
 
 impl Default for Settings {
@@ -80,6 +86,7 @@ impl Default for Settings {
             verbose_logging: false,
             paste_mode: PasteMode::default(),
             context_capture_enabled: true,
+            idle_minimize_timeout_ms: 3000,
             presets,
         }
     }
@@ -164,5 +171,42 @@ mod tests {
         let path = dir.path().join("config.json");
         std::fs::write(&path, r#"{"version": 99}"#).unwrap();
         assert!(Settings::load(&path).is_err());
+    }
+
+    #[test]
+    fn idle_minimize_timeout_defaults_when_missing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let raw = serde_json::json!({
+            "version": CURRENT_VERSION,
+            "hotkey": { "modifiers": ["Ctrl"], "key": "Space" },
+            "audio_device": null,
+            "language": "auto",
+            "stt_model": "whisper-1",
+            "refine_model": "openai/gpt-4o-mini",
+            "active_preset_id": null,
+            "overlay_enabled": true,
+            "start_beep": true,
+            "end_beep": true,
+            "auto_start": false,
+            "verbose_logging": false,
+            "paste_mode": "clipboard",
+            "context_capture_enabled": true,
+            "presets": { "presets": [], "active_id": null }
+        });
+        std::fs::write(&path, raw.to_string()).unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.idle_minimize_timeout_ms, 3000);
+    }
+
+    #[test]
+    fn idle_minimize_timeout_round_trips() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut s = Settings::default();
+        s.idle_minimize_timeout_ms = 1500;
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.idle_minimize_timeout_ms, 1500);
     }
 }
