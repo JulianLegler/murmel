@@ -134,10 +134,10 @@
     collapseTimer = setTimeout(() => {
       stripExpanded = false;
       collapseTimer = null;
-      // Strip is still visible (just collapsed to icon) and within the
-      // pill's always-interactive bottom region, so we no longer need
-      // the whole window expanded for click capture.
-      if (!menuOpen) api.setOverlayExpanded(false).catch(() => {});
+      // Strip sits ABOVE the pill (outside the always-interactive bottom
+      // hot-zone), so we keep the overlay expanded while the strip is
+      // visible — even when collapsed to an icon. Only context_cleared
+      // / context_consumed fully release expanded.
     }, STRIP_COLLAPSE_DELAY_MS);
   }
 
@@ -214,6 +214,7 @@
     unlistenContextCaptured = await listen<ContextPreview | null>(
       "context_captured",
       (ev) => {
+        console.log("[overlay] context_captured", ev.payload);
         if (!ev.payload) return;
         contextPreview = ev.payload;
         expandStripWithTimer();
@@ -560,7 +561,8 @@
   }
   .context-strip {
     position: fixed;
-    bottom: -22px;
+    /* Sits above the pill: pill bottom=14px + ~36px height + 6px gap = 56px. */
+    bottom: 56px;
     left: 50%;
     transform: translateX(-50%);
     display: flex;
