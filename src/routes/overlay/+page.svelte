@@ -13,7 +13,7 @@
     | { kind: "error"; message: string }
     | { kind: "context_consumed" };
 
-  const BAR_COUNT = 14;
+  const BAR_COUNT = 18;
   let status = $state("Ready");
   let level = $state(0);
   let visible = $state(true);
@@ -394,6 +394,20 @@
 
   const activePresetIsLive = $derived(settingsRef?.paste_mode === "live");
 
+  // Single source of truth for the pill's visual phase, fed to data-phase for
+  // CSS to colour the dot, ring shadow, and progress bar accent.
+  const dataPhase = $derived(
+    recording
+      ? "recording"
+      : phase === "transcribing"
+        ? "transcribing"
+        : phase === "refining"
+          ? "refining"
+          : status === "Done"
+            ? "done"
+            : "idle"
+  );
+
 </script>
 
 {#if visible}
@@ -402,17 +416,23 @@
     class="pill"
     class:recording
     class:minimized
+    data-phase={dataPhase}
     bind:this={pillEl}
     onmouseenter={() => { pillHovered = true; cancelMinimize(); }}
     onmouseleave={() => { pillHovered = false; }}
   >
-    <div class="dot"></div>
+    <div class="dot-wrap">
+      <div class="dot"></div>
+      {#if recording}
+        <div class="dot-ring"></div>
+      {/if}
+    </div>
     <div class="content">
       <span class="status">{status}</span>
       {#if recording}
         <div class="wave">
           {#each history as h, i (i)}
-            <div class="bar" style="height: {Math.max(8, h * 100)}%"></div>
+            <div class="bar" style="height: {Math.max(10, h * 100)}%"></div>
           {/each}
         </div>
       {:else if phase !== "idle"}
@@ -424,20 +444,25 @@
         <span class="hint">Press shortcut to refactor</span>
       {:else if settingsRef}
         <button
-          class="mode-btn"
+          class="chip mode-btn"
           title="Paste mode (click to cycle)"
           onclick={togglePasteMode}
         >
           {modeLabel(settingsRef.paste_mode)}
         </button>
       {/if}
+      <div class="divider"></div>
       <div class="preset-wrap">
         <button
-          class="preset-btn"
+          class="chip preset-btn"
           title="Active preset"
           onclick={toggleMenu}
         >
-          {activeName} <span class="caret">▾</span>
+          <span class="preset-dot"></span>
+          <span>{activeName}</span>
+          <svg class="caret" width="8" height="8" viewBox="0 0 8 8" aria-hidden="true">
+            <path d="M 1 3 L 4 6 L 7 3" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" />
+          </svg>
         </button>
         {#if menuOpen}
           <div class="menu" bind:this={menuEl}>
@@ -490,40 +515,89 @@
     background: transparent;
     overflow: hidden;
   }
+
+  /* ============================================================
+     Pill — PillClassic from Murmur design handoff.
+     Layered gradient surface, soft drop shadow, accent-tinted ring
+     while recording, gradient progress bar.
+     ============================================================ */
   .pill {
     position: fixed;
     bottom: 14px;
     left: 50%;
     transform: translateX(-50%);
-    background: rgba(20, 20, 20, 0.9);
-    color: #fff;
-    padding: 8px 16px;
-    border-radius: 999px;
-    font-family: -apple-system, system-ui, sans-serif;
-    font-size: 13px;
-    backdrop-filter: blur(8px);
-    display: flex;
+    height: 40px;
+    display: inline-flex;
     align-items: center;
     gap: 10px;
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
+    padding: 8px 8px 8px 14px;
+    border-radius: var(--r-pill);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    color: var(--fg-0);
+    background: linear-gradient(180deg,
+      oklch(0.22 0.02 270 / 0.92),
+      oklch(0.18 0.02 270 / 0.94));
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    border: 1px solid oklch(1 0 0 / 0.08);
+    box-shadow:
+      0 10px 30px oklch(0 0 0 / 0.45),
+      inset 0 1px 0 oklch(1 0 0 / 0.05),
+      inset 0 -1px 0 oklch(0 0 0 / 0.4);
     transition:
-      padding 240ms cubic-bezier(0.4, 0, 0.2, 1),
-      gap 240ms cubic-bezier(0.4, 0, 0.2, 1);
+      height 240ms var(--ease-out),
+      padding 240ms var(--ease-out),
+      gap 240ms var(--ease-out),
+      box-shadow 200ms linear;
   }
+
+  /* Phase-tinted accent ring shadows */
+  .pill[data-phase="recording"] {
+    box-shadow:
+      0 10px 30px oklch(0 0 0 / 0.45),
+      0 0 0 1px oklch(0.70 0.22 25 / 0.4),
+      0 0 28px oklch(0.70 0.22 25 / 0.35),
+      inset 0 1px 0 oklch(1 0 0 / 0.05);
+  }
+  .pill[data-phase="transcribing"] {
+    box-shadow:
+      0 10px 30px oklch(0 0 0 / 0.45),
+      0 0 0 1px oklch(0.78 0.14 210 / 0.35),
+      0 0 24px oklch(0.78 0.14 210 / 0.25),
+      inset 0 1px 0 oklch(1 0 0 / 0.05);
+  }
+  .pill[data-phase="refining"] {
+    box-shadow:
+      0 10px 30px oklch(0 0 0 / 0.45),
+      0 0 0 1px oklch(0.68 0.20 295 / 0.4),
+      0 0 24px oklch(0.68 0.20 295 / 0.3),
+      inset 0 1px 0 oklch(1 0 0 / 0.05);
+  }
+  .pill[data-phase="done"] {
+    box-shadow:
+      0 10px 30px oklch(0 0 0 / 0.45),
+      0 0 0 1px oklch(0.78 0.16 155 / 0.4),
+      0 0 24px oklch(0.78 0.16 155 / 0.3),
+      inset 0 1px 0 oklch(1 0 0 / 0.05);
+  }
+
   .content {
     display: flex;
     align-items: center;
     gap: 10px;
     /* Clip horizontally for the width animation; keep vertical visible so the
-       absolutely-positioned preset-menu (which opens upward) is not clipped. */
+       absolutely-positioned preset-menu (opens upward) is not clipped. */
     overflow: clip visible;
     max-width: 1200px;
     opacity: 1;
     transition:
-      max-width 240ms cubic-bezier(0.4, 0, 0.2, 1),
-      opacity 140ms cubic-bezier(0.4, 0, 0.2, 1) 100ms;
+      max-width 240ms var(--ease-out),
+      opacity 140ms var(--ease-out) 100ms;
   }
+
   .pill.minimized {
+    height: 24px;
     padding: 6px;
     gap: 0;
   }
@@ -531,8 +605,8 @@
     max-width: 0;
     opacity: 0;
     transition:
-      max-width 240ms cubic-bezier(0.4, 0, 0.2, 1) 80ms,
-      opacity 140ms cubic-bezier(0.4, 0, 0.2, 1);
+      max-width 240ms var(--ease-out) 80ms,
+      opacity 140ms var(--ease-out);
   }
   .pill.minimized .content > * {
     pointer-events: none;
@@ -543,186 +617,237 @@
     100% { transform: scale(1); }
   }
   .pill.minimized .dot {
-    animation: dot-tuck 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    animation: dot-tuck 320ms var(--ease-spring);
+  }
+
+  /* Status dot + ring pulse */
+  .dot-wrap {
+    position: relative;
+    width: 10px;
+    height: 10px;
+    flex-shrink: 0;
   }
   .dot {
     width: 10px;
     height: 10px;
     border-radius: 50%;
-    background: #888;
-    transition: background 200ms;
+    background: var(--fg-3);
+    transition: background 200ms, box-shadow 200ms;
   }
-  .pill.recording .dot {
-    background: #f33;
-    animation: pulse 1.2s ease-in-out infinite;
+  .pill[data-phase="recording"] .dot {
+    background: var(--accent-red);
+    box-shadow: 0 0 8px var(--accent-red);
   }
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.5; }
+  .pill[data-phase="transcribing"] .dot {
+    background: var(--accent-cyan);
+    box-shadow: 0 0 8px oklch(0.78 0.14 210 / 0.7);
   }
+  .pill[data-phase="refining"] .dot {
+    background: var(--accent-violet);
+    box-shadow: 0 0 8px oklch(0.68 0.20 295 / 0.7);
+  }
+  .pill[data-phase="done"] .dot {
+    background: var(--success);
+    box-shadow: 0 0 8px oklch(0.78 0.16 155 / 0.7);
+  }
+  .dot-ring {
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 1px solid var(--accent-red);
+    opacity: 0.5;
+    animation: ring-pulse 1.4s var(--ease-out) infinite;
+    pointer-events: none;
+  }
+  @keyframes ring-pulse {
+    0%   { transform: scale(0.7); opacity: 0.7; }
+    100% { transform: scale(2.2); opacity: 0; }
+  }
+
   .status {
     white-space: nowrap;
+    color: var(--fg-0);
+    font-weight: 500;
+    letter-spacing: -0.01em;
   }
+
+  /* Waveform */
   .wave {
     display: flex;
     align-items: center;
     gap: 2px;
-    width: 80px;
+    width: 88px;
     height: 22px;
   }
   .bar {
     flex: 1;
-    background: linear-gradient(180deg, #ff7b6b, #f33);
+    background: linear-gradient(180deg,
+      oklch(0.82 0.18 25),
+      oklch(0.65 0.22 25));
     border-radius: 2px;
-    transition: height 80ms ease-out;
-    min-height: 8%;
+    min-height: 10%;
+    transition: height 60ms var(--ease-out);
   }
+
+  /* Progress bar */
   .progress {
-    width: 100px;
-    height: 6px;
-    background: rgba(255, 255, 255, 0.12);
-    border-radius: 999px;
+    width: 96px;
+    height: 4px;
+    background: oklch(1 0 0 / 0.08);
+    border-radius: var(--r-pill);
     overflow: hidden;
   }
   .progress-fill {
     height: 100%;
-    background: linear-gradient(90deg, #4aa8ff, #6bd0ff);
-    border-radius: 999px;
+    background: var(--grad-primary);
+    border-radius: var(--r-pill);
     transition: width 120ms linear;
   }
   .progress.refine .progress-fill {
-    background: linear-gradient(90deg, #b070ff, #e07bff);
+    background: linear-gradient(90deg, var(--accent-pink), var(--accent-violet));
   }
-  .preset-wrap {
-    position: relative;
-  }
-  .preset-btn,
-  .mode-btn {
-    background: rgba(255, 255, 255, 0.08);
-    color: #ddd;
-    border: none;
+
+  /* Chips (mode + preset) */
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
     padding: 4px 10px;
-    border-radius: 999px;
+    background: oklch(1 0 0 / 0.06);
+    border: 1px solid oklch(1 0 0 / 0.06);
+    color: var(--fg-1);
+    border-radius: var(--r-pill);
     font-size: 12px;
     font-family: inherit;
     cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 4px;
     white-space: nowrap;
+    transition: background 160ms var(--ease-out), color 160ms var(--ease-out);
   }
-  .preset-btn:hover,
-  .mode-btn:hover {
-    background: rgba(255, 255, 255, 0.16);
-    color: #fff;
+  .chip:hover {
+    background: oklch(1 0 0 / 0.12);
+    color: var(--fg-0);
   }
+  .chip svg { opacity: 0.6; }
+
+  .preset-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--grad-primary);
+    flex-shrink: 0;
+  }
+
+  .divider {
+    width: 1px;
+    height: 16px;
+    background: oklch(1 0 0 / 0.08);
+    flex-shrink: 0;
+  }
+
   .hint {
     font-size: 12px;
-    color: #bbb;
+    color: var(--fg-2);
     white-space: nowrap;
     font-style: italic;
   }
-  .caret {
-    font-size: 10px;
-    opacity: 0.7;
+
+  /* Preset menu (popover above pill) */
+  .preset-wrap {
+    position: relative;
   }
   .menu {
     position: absolute;
-    bottom: calc(100% + 8px);
+    bottom: calc(100% + 10px);
     right: 0;
-    background: rgba(28, 28, 28, 0.97);
-    border-radius: 10px;
-    padding: 4px;
-    min-width: 140px;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
-    backdrop-filter: blur(8px);
+    min-width: 180px;
+    padding: 6px;
+    background: oklch(0.18 0.02 270 / 0.96);
+    border: 1px solid oklch(1 0 0 / 0.08);
+    border-radius: var(--r-md);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    box-shadow: var(--shadow-lg);
     display: flex;
     flex-direction: column;
     /* Cap to the available space above the pill inside the fixed-height
-       (240px) overlay window so items past the top stay reachable via
-       scroll instead of being clipped by the window edge. */
+       overlay window so items past the top stay reachable via scroll. */
     max-height: 180px;
     overflow-y: auto;
     scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+    scrollbar-color: oklch(1 0 0 / 0.2) transparent;
   }
-  .menu::-webkit-scrollbar {
-    width: 6px;
-  }
-  .menu::-webkit-scrollbar-track {
-    background: transparent;
-  }
+  .menu::-webkit-scrollbar { width: 6px; }
+  .menu::-webkit-scrollbar-track { background: transparent; }
   .menu::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.2);
+    background: oklch(1 0 0 / 0.2);
     border-radius: 3px;
   }
   .menu::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.35);
+    background: oklch(1 0 0 / 0.35);
   }
   .menu-item {
     background: transparent;
-    color: #ddd;
+    color: var(--fg-1);
     border: none;
-    padding: 6px 10px;
-    border-radius: 6px;
+    padding: 8px 10px;
+    border-radius: var(--r-sm);
     font-family: inherit;
-    font-size: 12px;
+    font-size: 12.5px;
     text-align: left;
     cursor: pointer;
     white-space: nowrap;
+    transition: background 120ms var(--ease-out);
   }
   .menu-item:hover {
-    background: rgba(255, 255, 255, 0.1);
-    color: #fff;
+    background: oklch(0.68 0.20 295 / 0.18);
+    color: var(--fg-0);
   }
   .menu-item.active {
-    background: rgba(255, 51, 51, 0.25);
-    color: #fff;
+    background: oklch(0.68 0.20 295 / 0.22);
+    color: var(--fg-0);
   }
+
+  /* Context strip — paperclip pill above the main pill */
   .context-strip {
     position: fixed;
-    /* Sits above the pill: pill bottom=14px + ~36px height + 6px gap = 56px. */
-    bottom: 56px;
+    /* Above the 40px pill at bottom:14 + 6 gap. */
+    bottom: 60px;
     left: 50%;
     transform: translateX(-50%);
     display: flex;
     align-items: center;
     gap: 6px;
     padding: 3px 10px;
-    border-radius: 999px;
-    background: rgba(20, 20, 20, 0.85);
-    color: #ddd;
-    border: none;
-    font-family: -apple-system, system-ui, sans-serif;
+    border-radius: var(--r-pill);
+    background: oklch(0.18 0.02 270 / 0.85);
+    color: var(--fg-1);
+    border: 1px solid oklch(1 0 0 / 0.06);
+    font-family: var(--font-sans);
     font-size: 11px;
     line-height: 1;
     cursor: pointer;
     white-space: nowrap;
     overflow: hidden;
-    backdrop-filter: blur(8px);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
-    transition: max-width 200ms ease, padding 200ms ease;
-    max-width: 28px;
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    box-shadow: var(--shadow-md);
+    transition: max-width 200ms var(--ease-out), padding 200ms var(--ease-out), background 160ms var(--ease-out);
+    max-width: 30px;
   }
   .context-strip.expanded {
     max-width: 320px;
     padding: 3px 12px;
   }
   .context-strip.warn {
-    border: 1px solid rgba(255, 200, 0, 0.45);
+    border-color: oklch(0.82 0.16 80 / 0.55);
   }
   .context-strip:hover {
-    background: rgba(40, 40, 40, 0.92);
-    color: #fff;
+    background: oklch(0.22 0.02 270 / 0.92);
+    color: var(--fg-0);
   }
-  .strip-icon {
-    font-size: 13px;
-    flex-shrink: 0;
-  }
-  .strip-warn {
-    font-size: 12px;
-    flex-shrink: 0;
-  }
+  .strip-icon { font-size: 13px; flex-shrink: 0; }
+  .strip-warn { font-size: 12px; flex-shrink: 0; }
   .strip-text {
     text-overflow: ellipsis;
     overflow: hidden;
