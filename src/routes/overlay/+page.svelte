@@ -204,8 +204,13 @@
       loadPresets();
     });
     unlistenSelection = await listen<number>("selection_state", (e) => {
-      cancelMinimize();
       const n = e.payload;
+      // Only cancel idle-minimize on a real selection (n > 0). The poll
+      // thread emits an initial n=0 right after startup, and unconditionally
+      // cancelling here killed the very first idle timer before it could
+      // fire — meaning the pill never minimized until after the first
+      // recording toggled the effect's inputs.
+      if (n > 0) cancelMinimize();
       selectionChars = n;
       if (!recording) {
         if (n > 0) {
