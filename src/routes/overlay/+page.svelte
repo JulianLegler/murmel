@@ -389,7 +389,15 @@
 </script>
 
 {#if visible}
-  <div class="pill" class:recording bind:this={pillEl}>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="pill"
+    class:recording
+    class:minimized
+    bind:this={pillEl}
+    onmouseenter={() => { pillHovered = true; cancelMinimize(); }}
+    onmouseleave={() => { pillHovered = false; }}
+  >
     <div class="dot"></div>
     <span class="status">{status}</span>
     {#if recording}
