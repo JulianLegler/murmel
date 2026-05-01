@@ -36,6 +36,7 @@
   let lastReportedWidth = 0;
   let resizeObserver: ResizeObserver | null = null;
   let menuEl = $state<HTMLDivElement | null>(null);
+  let stripEl = $state<HTMLButtonElement | null>(null);
   let contextPreview = $state<ContextPreview | null>(null);
   let stripExpanded = $state(false);
   let collapseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -337,10 +338,12 @@
     resizeObserver = new ResizeObserver(() => {
       const pillW = pillEl?.offsetWidth ?? 0;
       const menuW = menuEl?.offsetWidth ?? 0;
-      reportWidth(Math.max(pillW, menuW));
+      const stripW = stripEl?.offsetWidth ?? 0;
+      reportWidth(Math.max(pillW, menuW, stripW));
     });
     resizeObserver.observe(pillEl);
     if (menuEl) resizeObserver.observe(menuEl);
+    if (stripEl) resizeObserver.observe(stripEl);
   });
 
   $effect(() => {
@@ -451,6 +454,7 @@
       class="context-strip"
       class:expanded={stripExpanded}
       class:warn={activePresetIsLive}
+      bind:this={stripEl}
       aria-label={activePresetIsLive
         ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
         : "Klick zum Verwerfen"}
