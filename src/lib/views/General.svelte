@@ -43,6 +43,11 @@
 <label><input type="checkbox" bind:checked={settings.start_beep} onchange={onchange} /> Start beep</label>
 <label><input type="checkbox" bind:checked={settings.end_beep} onchange={onchange} /> End beep</label>
 <label><input type="checkbox" bind:checked={settings.auto_start} onchange={onchange} /> Start with Windows</label>
+<label>
+  <input type="checkbox" bind:checked={settings.start_hidden} onchange={onchange} />
+  Settings-Fenster beim Start ausblenden
+  <span class="hint">— per Tray-Icon wieder anzeigen</span>
+</label>
 <label><input type="checkbox" bind:checked={settings.verbose_logging} onchange={onchange} /> Verbose logging</label>
 <label>
   <input type="checkbox" bind:checked={settings.context_capture_enabled} onchange={onchange} />

@@ -36,6 +36,7 @@ export type Settings = {
   paste_mode: PasteMode;
   context_capture_enabled: boolean;
   idle_minimize_timeout_ms: number;
+  start_hidden: boolean;
   presets: PresetStore;
 };
 
