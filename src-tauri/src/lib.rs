@@ -237,8 +237,20 @@ const OVERLAY_W: f64 = 340.0;
 const OVERLAY_W_MAX: f64 = 1200.0;
 const OVERLAY_W_MIN: f64 = 40.0;
 const OVERLAY_FULL_H: f64 = 240.0;
-const OVERLAY_PILL_H: f64 = 50.0;
-const OVERLAY_BOTTOM_GAP: f64 = 40.0;
+/// Pill css `bottom` — also the size of the transparent strip below the pill
+/// that exists so the drop-shadow can render without being clipped. The
+/// cursor-passthrough thread keeps that strip click-through so a Windows
+/// taskbar underneath stays clickable.
+const OVERLAY_PILL_BOTTOM_OFFSET: f64 = 40.0;
+/// Distance from the window's bottom edge to the pill's TOP edge. Equals
+/// `OVERLAY_PILL_BOTTOM_OFFSET + pill_height` (40 + 40). Defines the upper
+/// edge of the click-active region when the dropdown isn't open.
+const OVERLAY_PILL_TOP_OFFSET: f64 = 80.0;
+/// Margin between the window's bottom and the screen's bottom edge. With the
+/// pill now 40 px above the window's bottom, this is intentionally small —
+/// the bottom of the window overlaps the taskbar but is fully transparent
+/// and click-through, so the pill itself sits well above the taskbar.
+const OVERLAY_BOTTOM_GAP: f64 = 14.0;
 
 const TRAY_W: f64 = 296.0;
 const TRAY_H: f64 = 440.0;
@@ -511,15 +523,22 @@ fn spawn_cursor_passthrough_thread(app: tauri::AppHandle) {
 
             let expanded = OVERLAY_EXPANDED.load(std::sync::atomic::Ordering::Acquire);
             let scale = overlay.scale_factor().unwrap_or(1.0);
+            let win_bottom = win_pos.y as f64 + win_size.height as f64;
+            // Active region top: full window when the menu is open (so it
+            // stays interactive even though it pops upward), else just the
+            // top of the pill itself.
             let active_top = if expanded {
                 win_pos.y as f64
             } else {
-                win_pos.y as f64 + win_size.height as f64 - OVERLAY_PILL_H * scale
+                win_bottom - OVERLAY_PILL_TOP_OFFSET * scale
             };
+            // Active region bottom: above the transparent strip that exists
+            // for the drop-shadow / taskbar overlap, never the window's
+            // physical bottom.
+            let active_bottom = win_bottom - OVERLAY_PILL_BOTTOM_OFFSET * scale;
             let in_x = cursor.x >= win_pos.x as f64
                 && cursor.x < win_pos.x as f64 + win_size.width as f64;
-            let in_y = cursor.y >= active_top
-                && cursor.y < win_pos.y as f64 + win_size.height as f64;
+            let in_y = cursor.y >= active_top && cursor.y < active_bottom;
             let want_passthrough = !(in_x && in_y);
             if want_passthrough != last_passthrough {
                 if let Err(e) = overlay.set_ignore_cursor_events(want_passthrough) {

@@ -30,9 +30,10 @@
   let menuOpen = $state(false);
   let settingsRef = $state<Settings | null>(null);
   let pillEl = $state<HTMLDivElement | null>(null);
-  // Margin around the pill so the window has a few pixels of slack on each
-  // side for the drop shadow / glow.
-  const PILL_PADDING = 24;
+  // Slack around the pill (per side) inside the host window. Generous so the
+  // PillClassic drop-shadow + accent-ring glow render without being clipped
+  // by the invisible window borders.
+  const PILL_PADDING = 40;
   let lastReportedWidth = 0;
   let resizeObserver: ResizeObserver | null = null;
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -523,7 +524,11 @@
      ============================================================ */
   .pill {
     position: fixed;
-    bottom: 14px;
+    /* Sits 40 px above the window's bottom edge so the drop-shadow + accent
+       glow have room before the (invisible) window border clips them. The
+       Rust side moves the host window 26 px lower on screen to compensate
+       so the pill's on-screen position is unchanged. */
+    bottom: 40px;
     left: 50%;
     transform: translateX(-50%);
     height: 40px;
@@ -811,8 +816,8 @@
   /* Context strip — paperclip pill above the main pill */
   .context-strip {
     position: fixed;
-    /* Above the 40px pill at bottom:14 + 6 gap. */
-    bottom: 60px;
+    /* Above the 40 px pill at bottom:40 + 6 gap = 86. */
+    bottom: 86px;
     left: 50%;
     transform: translateX(-50%);
     display: flex;
