@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import { api, type Settings } from "$lib/api";
   import General from "$lib/views/General.svelte";
   import Keys from "$lib/views/Keys.svelte";
@@ -12,11 +13,19 @@
   let tab = $state<Tab>("general");
   let settings = $state<Settings | null>(null);
   let firstRun = $state(false);
+  let unlistenTrayOpen: (() => void) | null = null;
 
   onMount(async () => {
     settings = await api.getSettings();
     const k = await api.getApiKey("openai_api_key");
     firstRun = !k;
+    unlistenTrayOpen = await listen<Tab>("tray_open_settings", (e) => {
+      tab = e.payload;
+    });
+  });
+
+  onDestroy(() => {
+    if (unlistenTrayOpen) unlistenTrayOpen();
   });
 
   async function save() {

@@ -83,4 +83,7 @@ export const api = {
     invoke<void>("set_overlay_width", { width }),
   clearContext: () => invoke<void>("clear_context"),
   getContextPreview: () => invoke<ContextPreview | null>("get_context_preview"),
+  hideTrayPopover: () => invoke<void>("hide_tray_popover"),
+  showSettingsWindow: () => invoke<void>("show_settings_window"),
+  quitApp: () => invoke<void>("quit_app"),
 };

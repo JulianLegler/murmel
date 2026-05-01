@@ -25,7 +25,7 @@ use crate::settings::{HotkeyBinding, Settings};
 use crate::stt::{Stt, SttConfig};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::{mpsc, Mutex};
 
@@ -199,12 +199,50 @@ fn get_context_preview(
     store.peek()
 }
 
+/// Tray popover hides itself after a button is clicked. Called from the
+/// frontend at the end of action handlers (Open settings, Quit, …).
+#[tauri::command]
+async fn hide_tray_popover(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("tray") {
+        let _ = w.hide();
+    }
+    Ok(())
+}
+
+/// Shows (and focuses) the settings window. Used from the tray popover's
+/// "Open settings" / "View history" actions. Rebuilds the window if the
+/// user has somehow lost it (e.g. CloseRequested handler bug).
+#[tauri::command]
+async fn show_settings_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    } else {
+        WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("/".into()))
+            .title("Whisper")
+            .inner_size(800.0, 600.0)
+            .build()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 const OVERLAY_W: f64 = 340.0;
 const OVERLAY_W_MAX: f64 = 1200.0;
 const OVERLAY_W_MIN: f64 = 40.0;
 const OVERLAY_FULL_H: f64 = 240.0;
 const OVERLAY_PILL_H: f64 = 50.0;
 const OVERLAY_BOTTOM_GAP: f64 = 40.0;
+
+const TRAY_W: f64 = 296.0;
+const TRAY_H: f64 = 440.0;
+const TRAY_GAP_PX: f64 = 6.0;
 
 /// Shared with the cursor-polling thread: when true, the pill's interactive
 /// region extends to the full window so the open dropdown can be clicked.
@@ -347,6 +385,115 @@ async fn set_overlay_width(app: tauri::AppHandle, width: f64) -> Result<(), Stri
     Ok(())
 }
 
+/// Place the tray popover near the tray icon and show it. The TrayIconEvent
+/// gives us the icon's screen rect (already in physical pixels) and the click
+/// position; we anchor the popover above-and-right-aligned with the icon, then
+/// clamp into the monitor that contains the icon.
+fn show_tray_popover(
+    app: &tauri::AppHandle,
+    rect: tauri::Rect,
+    fallback_pos: tauri::PhysicalPosition<f64>,
+) {
+    let Some(win) = app.get_webview_window("tray") else {
+        tracing::warn!("tray popover window missing");
+        return;
+    };
+    // If already visible, treat the click as a toggle and hide instead.
+    if win.is_visible().unwrap_or(false) {
+        let _ = win.hide();
+        return;
+    }
+    let monitors = match win.available_monitors() {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, "available_monitors failed");
+            return;
+        }
+    };
+    // tauri::Rect carries Position/Size as enums (Physical | Logical). The
+    // tray plugin emits physical pixels on Windows but we still need to
+    // unwrap defensively. Convert to physical f64 once, up-front.
+    let (icon_x, icon_y, icon_w, icon_h): (f64, f64, f64, f64) = {
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let (px, py) = match rect.position {
+            tauri::Position::Physical(p) => (p.x as f64, p.y as f64),
+            tauri::Position::Logical(p) => (p.x * scale, p.y * scale),
+        };
+        let (sw, sh) = match rect.size {
+            tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
+            tauri::Size::Logical(s) => (s.width * scale, s.height * scale),
+        };
+        (px, py, sw, sh)
+    };
+    let anchor_x = icon_x;
+    let anchor_y = icon_y;
+    let target = monitors
+        .iter()
+        .find(|m| {
+            let p = m.position();
+            let s = m.size();
+            let x_min = p.x as f64;
+            let y_min = p.y as f64;
+            let x_max = x_min + s.width as f64;
+            let y_max = y_min + s.height as f64;
+            anchor_x >= x_min && anchor_x < x_max && anchor_y >= y_min && anchor_y < y_max
+        })
+        .or_else(|| {
+            monitors.iter().find(|m| {
+                let p = m.position();
+                let s = m.size();
+                let x_min = p.x as f64;
+                let y_min = p.y as f64;
+                let x_max = x_min + s.width as f64;
+                let y_max = y_min + s.height as f64;
+                fallback_pos.x >= x_min
+                    && fallback_pos.x < x_max
+                    && fallback_pos.y >= y_min
+                    && fallback_pos.y < y_max
+            })
+        })
+        .or_else(|| monitors.first());
+    let Some(monitor) = target else {
+        tracing::warn!("no monitor found for tray popover");
+        return;
+    };
+
+    let scale = monitor.scale_factor();
+    let m_pos = monitor.position();
+    let m_size = monitor.size();
+    let popover_w = (TRAY_W * scale).round();
+    let popover_h = (TRAY_H * scale).round();
+    let gap = (TRAY_GAP_PX * scale).round();
+
+    // Right-align with the icon's right edge; if the icon is on the bottom
+    // taskbar (the common case) we sit above; if it's on the top, we drop
+    // below.
+    let icon_right = icon_x + icon_w;
+    let mut x = icon_right - popover_w;
+    let prefer_above =
+        anchor_y + icon_h / 2.0 >= m_pos.y as f64 + m_size.height as f64 / 2.0;
+    let mut y = if prefer_above {
+        icon_y - popover_h - gap
+    } else {
+        icon_y + icon_h + gap
+    };
+
+    // Clamp into the monitor so the popover stays fully visible.
+    let m_left = m_pos.x as f64;
+    let m_top = m_pos.y as f64;
+    let m_right = m_left + m_size.width as f64;
+    let m_bottom = m_top + m_size.height as f64;
+    if x + popover_w > m_right { x = m_right - popover_w - gap; }
+    if x < m_left { x = m_left + gap; }
+    if y + popover_h > m_bottom { y = m_bottom - popover_h - gap; }
+    if y < m_top { y = m_top + gap; }
+
+    if let Err(e) = win.set_position(tauri::PhysicalPosition::new(x, y)) {
+        tracing::warn!(error = %e, "tray popover set_position failed");
+    }
+    let _ = win.show();
+}
+
 /// Background thread that toggles the overlay's `ignore_cursor_events` so the
 /// transparent area above the pill stays click-through, but the pill itself
 /// (or the whole window when the dropdown is open) accepts mouse events.
@@ -469,7 +616,10 @@ pub fn run() {
             set_overlay_expanded,
             set_overlay_width,
             clear_context,
-            get_context_preview
+            get_context_preview,
+            hide_tray_popover,
+            show_settings_window,
+            quit_app
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -521,6 +671,53 @@ pub fn run() {
             }
             spawn_cursor_passthrough_thread(app.handle().clone());
 
+            // Tray popover — small transparent webview, hidden until the user
+            // left-clicks the tray icon. Right-clicking still pops the native
+            // menu (configured below) as a platform-native fallback.
+            let tray_win = WebviewWindowBuilder::new(
+                app,
+                "tray",
+                WebviewUrl::App("tray".into()),
+            )
+            .title("Whisper Tray")
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focused(false)
+            .visible(false)
+            .shadow(false)
+            .inner_size(TRAY_W, TRAY_H)
+            .build()?;
+            #[cfg(windows)]
+            {
+                if let Ok(hwnd) = tray_win.hwnd() {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+                    };
+                    unsafe {
+                        let hwnd = HWND(hwnd.0);
+                        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                        let new = cur | WS_EX_NOACTIVATE.0 as isize;
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+                    }
+                }
+            }
+            // Auto-hide on focus loss so clicking elsewhere closes the popover.
+            // Despite WS_EX_NOACTIVATE the webview can still receive Focused
+            // events when the user interacts with it; we only hide on the
+            // unfocused edge.
+            {
+                let tray_for_blur = tray_win.clone();
+                tray_win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::Focused(false) = event {
+                        let _ = tray_for_blur.hide();
+                    }
+                });
+            }
+
             // Closing the main (settings) window only hides it, so the tray
             // entry can re-open the same instance instead of finding nothing.
             if let Some(main) = app.get_webview_window("main") {
@@ -565,7 +762,22 @@ pub fn run() {
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
+                // Right-click keeps the native menu (Windows convention);
+                // left-click is handled below to show the styled popover.
+                .show_menu_on_left_click(false)
                 .tooltip("Whisper")
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        rect,
+                        position,
+                        ..
+                    } = event
+                    {
+                        show_tray_popover(tray.app_handle(), rect, position);
+                    }
+                })
                 .on_menu_event(move |app, event| {
                     let id = event.id().0.as_str().to_string();
                     if id == "quit" {
