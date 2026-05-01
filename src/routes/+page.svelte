@@ -2,15 +2,16 @@
   import { onDestroy, onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { api, type Settings } from "$lib/api";
+  import Dashboard from "$lib/views/Dashboard.svelte";
   import General from "$lib/views/General.svelte";
   import Keys from "$lib/views/Keys.svelte";
   import Presets from "$lib/views/Presets.svelte";
   import History from "$lib/views/History.svelte";
   import FirstRun from "$lib/views/FirstRun.svelte";
 
-  type Tab = "general" | "keys" | "presets" | "history";
+  type Tab = "dashboard" | "general" | "keys" | "presets" | "history";
 
-  let tab = $state<Tab>("general");
+  let tab = $state<Tab>("dashboard");
   let settings = $state<Settings | null>(null);
   let firstRun = $state(false);
   let unlistenTrayOpen: (() => void) | null = null;
@@ -35,6 +36,7 @@
 
   type NavItem = { id: Tab; label: string; icon: string };
   const navItems: NavItem[] = [
+    { id: "dashboard", label: "Dashboard", icon: "home" },
     { id: "general", label: "General", icon: "settings" },
     { id: "keys", label: "API Keys", icon: "key" },
     { id: "presets", label: "Presets", icon: "layers" },
@@ -42,6 +44,7 @@
   ];
 
   const tabTitles: Record<Tab, string> = {
+    dashboard: "Dashboard",
     general: "General",
     keys: "API Keys",
     presets: "Presets",
@@ -70,7 +73,11 @@
             onclick={() => (tab = item.id)}
           >
             <span class="nav-icon" aria-hidden="true">
-              {#if item.icon === "settings"}
+              {#if item.icon === "home"}
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                  <path d="M2 7L8 2L14 7V13C14 13.5 13.5 14 13 14H10V10H6V14H3C2.5 14 2 13.5 2 13V7Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+                </svg>
+              {:else if item.icon === "settings"}
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
                   <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.3" />
                   <path d="M8 1V3M8 13V15M15 8H13M3 8H1M12.95 3.05L11.5 4.5M4.5 11.5L3.05 12.95M12.95 12.95L11.5 11.5M4.5 4.5L3.05 3.05" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
@@ -103,7 +110,9 @@
         <h1>{tabTitles[tab]}</h1>
       </header>
       <div class="content-body">
-        {#if tab === "general"}
+        {#if tab === "dashboard"}
+          <Dashboard onnavigate={(t) => (tab = t as Tab)} />
+        {:else if tab === "general"}
           <General bind:settings={settings} onchange={save} />
         {:else if tab === "keys"}
           <Keys />
