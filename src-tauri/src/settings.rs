@@ -36,6 +36,26 @@ impl Default for HotkeyBinding {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TtsSettings {
+    pub voice: String,
+    pub model: String,
+    pub hotkey: HotkeyBinding,
+}
+
+impl Default for TtsSettings {
+    fn default() -> Self {
+        Self {
+            voice: "alloy".into(),
+            model: "gpt-4o-mini-tts".into(),
+            hotkey: HotkeyBinding {
+                modifiers: vec!["Ctrl".into(), "Shift".into()],
+                key: "Space".into(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub version: u32,
@@ -58,6 +78,8 @@ pub struct Settings {
     pub idle_minimize_timeout_ms: u64,
     #[serde(default)]
     pub start_hidden: bool,
+    #[serde(default)]
+    pub tts: TtsSettings,
     pub presets: crate::presets::PresetStore,
 }
 
@@ -90,6 +112,7 @@ impl Default for Settings {
             context_capture_enabled: true,
             idle_minimize_timeout_ms: 3000,
             start_hidden: false,
+            tts: TtsSettings::default(),
             presets,
         }
     }
@@ -249,5 +272,37 @@ mod tests {
         s.save(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded.start_hidden, true);
+    }
+
+    #[test]
+    fn tts_settings_default_voice_is_alloy() {
+        let s = Settings::default();
+        assert_eq!(s.tts.voice, "alloy");
+        assert_eq!(s.tts.model, "gpt-4o-mini-tts");
+        assert_eq!(s.tts.hotkey.modifiers, vec!["Ctrl".to_string(), "Shift".to_string()]);
+        assert_eq!(s.tts.hotkey.key, "Space");
+    }
+
+    #[test]
+    fn tts_settings_missing_in_json_falls_back_to_default() {
+        // Existing config files (pre-TTS) lack the `tts` key entirely.
+        let json = r#"{
+            "version": 1,
+            "hotkey": { "modifiers": ["Ctrl"], "key": "Space" },
+            "audio_device": null,
+            "language": "auto",
+            "stt_model": "whisper-1",
+            "refine_model": "openai/gpt-4o-mini",
+            "active_preset_id": null,
+            "overlay_enabled": true,
+            "start_beep": false,
+            "end_beep": false,
+            "auto_start": false,
+            "verbose_logging": false,
+            "presets": { "presets": [], "active_id": null }
+        }"#;
+        let parsed: Settings = serde_json::from_str(json).expect("parse");
+        assert_eq!(parsed.tts.voice, "alloy");
+        assert_eq!(parsed.tts.model, "gpt-4o-mini-tts");
     }
 }
