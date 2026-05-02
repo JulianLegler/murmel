@@ -73,6 +73,11 @@ struct LiveCtx {
     transcript: Arc<std::sync::Mutex<String>>,
     bytes_sent: Arc<std::sync::atomic::AtomicU64>,
     bytes_received: Arc<std::sync::atomic::AtomicU64>,
+    /// Wall-clock cost of `RealtimeSession::start` (WS open + session.update).
+    ws_connect_ms: u64,
+    /// Set on the first transcript delta. Used to derive
+    /// `time_to_first_delta_ms` relative to `active.started`.
+    first_delta_at: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 struct ActiveRecording {
@@ -294,10 +299,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 }
                 let model = "gpt-4o-mini-transcribe".to_string();
                 let live_prompt = if glossary.is_empty() { None } else { Some(glossary.clone()) };
+                let ws_start = Instant::now();
                 let (session, mut events) =
                     RealtimeSession::start(key, model, effective_language.clone(), live_prompt)
                         .await
                         .map_err(|e| format!("realtime: {e}"))?;
+                let ws_connect_ms = ws_start.elapsed().as_millis() as u64;
                 let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<i16>>();
                 let rec = Recorder::start_with_chunk_sink(device.as_deref(), lvl_tx, Some(chunk_tx))
                     .map_err(|e| format!("microphone: {e}"))?;
@@ -340,6 +347,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 let transcript_for_events = transcript.clone();
                 let bytes_received_for_events = bytes_received.clone();
                 let on_event_for_events = self.on_event.clone();
+                let first_delta_at: Arc<std::sync::Mutex<Option<Instant>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let first_delta_for_events = first_delta_at.clone();
                 tokio::task::spawn_local(async move {
                     let mut ks = match inject::EnigoKeystroke::new() {
                         Ok(k) => k,
@@ -357,6 +367,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                 use std::sync::atomic::Ordering;
                                 bytes_received_for_events
                                     .fetch_add(s.len() as u64, Ordering::Release);
+                                if let Ok(mut g) = first_delta_for_events.lock() {
+                                    if g.is_none() {
+                                        *g = Some(Instant::now());
+                                    }
+                                }
                                 if let Err(e) = ks.type_text(&s) {
                                     tracing::warn!(error = %e, "live type_text failed");
                                 }
@@ -392,6 +407,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         transcript,
                         bytes_sent,
                         bytes_received,
+                        ws_connect_ms,
+                        first_delta_at,
                     }),
                     level_shutdown: level_shutdown_tx,
                     glossary: glossary.clone(),
@@ -418,6 +435,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
     }
 
     async fn stop_recording(self: Arc<Self>, active: ActiveRecording) {
+        let stop_started_at = Instant::now();
+        let recording_ms = active.started.elapsed().as_millis() as u64;
         // Stop the level-event ticker before any subsequent state event so
         // it cannot bounce a stale `Recording` event past us and re-register
         // the global ESC hotkey we are about to release.
@@ -425,6 +444,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let sample_rate = active.rec.sample_rate();
         let channels = active.rec.channels();
         let live = active.live;
+        let recording_started_at = active.started;
         let samples = active.rec.stop();
         let ms = duration_ms(&samples, sample_rate, channels);
         tracing::info!(ms, sample_rate, channels, "recording stopped");
@@ -439,6 +459,22 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 / (sample_rate.max(1) as f32 * channels.max(1) as f32);
             use std::sync::atomic::Ordering;
             let stt_model = "gpt-4o-mini-transcribe";
+            let finalize_ms = stop_started_at.elapsed().as_millis() as u64;
+            let time_to_first_delta_ms = live
+                .first_delta_at
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map(|i| i.duration_since(recording_started_at).as_millis() as u64);
+            let total_ms = recording_started_at.elapsed().as_millis() as u64;
+            let timings = crate::history::Timings {
+                recording_ms: Some(recording_ms),
+                ws_connect_ms: Some(live.ws_connect_ms),
+                time_to_first_delta_ms,
+                finalize_ms: Some(finalize_ms),
+                total_ms: Some(total_ms),
+                ..Default::default()
+            };
             let cost = CostInfo {
                 audio_seconds,
                 stt_cost_usd: pricing::transcription_cost_usd(
@@ -456,6 +492,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 context_used: false,
                 context_chars: 0,
                 app_rule_name: active.app_rule_name.clone(),
+                timings,
             };
             self.history.append(typed.clone(), typed.clone(), None, cost);
             tracing::info!(text_len = typed.len(), "live: done");
@@ -479,6 +516,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 glossary,
                 effective_language,
                 app_rule_name,
+                recording_ms,
+                stop_started_at,
             )
             .await;
         });
@@ -502,8 +541,15 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         glossary: String,
         effective_language: Option<String>,
         app_rule_name: Option<String>,
+        recording_ms: u64,
+        total_started_at: Instant,
     ) {
         tracing::info!(samples = samples.len(), "process: starting");
+        let mut timings = crate::history::Timings {
+            recording_ms: Some(recording_ms),
+            ..Default::default()
+        };
+        let preprocess_start = Instant::now();
         let captured = self.context_store.take();
         let whisper_prompt: Option<String> = match (
             !glossary.is_empty(),
@@ -531,6 +577,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let mono = to_16k_mono(&samples, sample_rate, channels);
         let chunks = split_for_upload(&mono, 16_000, UPLOAD_CHUNK_SECS, UPLOAD_CHUNK_FLEX_SECS);
         let audio_secs = mono.len() as f32 / 16_000.0;
+        timings.preprocess_ms = Some(preprocess_start.elapsed().as_millis() as u64);
+        let stt_start = Instant::now();
         (self.on_event)(PipelineEvent::Transcribing {
             estimated_secs: estimate_transcribe_secs(audio_secs, chunks.len()),
         });
@@ -644,6 +692,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         }
         let raw = combined;
         let wav_bytes = total_bytes_sent;
+        timings.stt_ms = Some(stt_start.elapsed().as_millis() as u64);
         if self.check_cancel() {
             return;
         }
@@ -667,6 +716,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             context_used: context_used_flag,
             context_chars,
             app_rule_name: app_rule_name.clone(),
+            timings: timings.clone(),
         };
         cost.stt_cost_usd =
             pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds, &raw);
@@ -683,6 +733,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             (self.on_event)(PipelineEvent::Refining {
                 estimated_secs: estimate_refine_secs(raw.len()),
             });
+            let refine_start = Instant::now();
             match self
                 .refine
                 .refine_stream_with_context(&preset, &raw, refine_ctx_owned.as_deref())
@@ -712,6 +763,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                             Ok(StreamItem::Delta(content)) => {
                                 if !had_first {
                                     had_first = true;
+                                    cost.timings.time_to_first_delta_ms =
+                                        Some(refine_start.elapsed().as_millis() as u64);
                                     tracing::info!("process: streaming first chunk");
                                 }
                                 cost.bytes_received += content.len() as u64;
@@ -737,6 +790,10 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                     message: format!("refine stream: {e}"),
                                 });
                                 if !typed.is_empty() {
+                                    cost.timings.refine_ms =
+                                        Some(refine_start.elapsed().as_millis() as u64);
+                                    cost.timings.total_ms =
+                                        Some(total_started_at.elapsed().as_millis() as u64);
                                     self.history.append(
                                         raw_for_history,
                                         typed,
@@ -748,6 +805,10 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                             }
                         }
                     }
+                    cost.timings.refine_ms =
+                        Some(refine_start.elapsed().as_millis() as u64);
+                    cost.timings.total_ms =
+                        Some(total_started_at.elapsed().as_millis() as u64);
                     self.history
                         .append(raw_for_history, typed.clone(), preset_name, cost);
                     tracing::info!(typed_len = typed.len(), "process: stream done");
@@ -759,14 +820,26 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     (self.on_event)(PipelineEvent::Error {
                         message: "Refine key invalid/missing — pasting raw".into(),
                     });
-                    self.clipboard_paste(raw_for_history, raw, preset_name, cost)
-                        .await;
+                    self.clipboard_paste(
+                        raw_for_history,
+                        raw,
+                        preset_name,
+                        cost,
+                        Some(total_started_at),
+                    )
+                    .await;
                     return;
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "stream start failed, falling back to clipboard");
-                    self.clipboard_paste(raw_for_history, raw, preset_name, cost)
-                        .await;
+                    self.clipboard_paste(
+                        raw_for_history,
+                        raw,
+                        preset_name,
+                        cost,
+                        Some(total_started_at),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -778,6 +851,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 (self.on_event)(PipelineEvent::Refining {
                     estimated_secs: estimate_refine_secs(raw.len()),
                 });
+                let refine_start = Instant::now();
                 match self
                     .refine
                     .refine_with_context(&p, &raw, refine_ctx_owned.as_deref())
@@ -795,6 +869,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                 u.completion_tokens,
                             );
                         }
+                        cost.timings.refine_ms =
+                            Some(refine_start.elapsed().as_millis() as u64);
                         r.text
                     }
                     Err(RefineError::Auth) => {
@@ -819,8 +895,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         if self.check_cancel() {
             return;
         }
-        self.clipboard_paste(raw_for_history, final_text, preset_name, cost)
-            .await;
+        self.clipboard_paste(
+            raw_for_history,
+            final_text,
+            preset_name,
+            cost,
+            Some(total_started_at),
+        )
+        .await;
     }
 
     /// Refine selected text directly — bypasses recording. Triggered when the
@@ -864,6 +946,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             context_used: context_used_flag,
             context_chars,
             app_rule_name: None,
+            timings: crate::history::Timings::default(),
         };
         (self.on_event)(PipelineEvent::Refining {
             estimated_secs: estimate_refine_secs(raw.len()),
@@ -907,7 +990,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 return;
             }
         };
-        self.clipboard_paste(raw, final_text, preset_name, cost).await;
+        self.clipboard_paste(raw, final_text, preset_name, cost, None).await;
     }
 
     async fn clipboard_paste(
@@ -915,7 +998,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         raw_for_history: String,
         final_text: String,
         preset_name: Option<String>,
-        cost: CostInfo,
+        mut cost: CostInfo,
+        total_started_at: Option<Instant>,
     ) {
         let mut cb = match inject::ArboardClipboard::new() {
             Ok(c) => c,
@@ -941,13 +1025,19 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             refine_usd = ?cost.refine_cost_usd,
             "process: pasting"
         );
+        let paste_start = Instant::now();
+        let inject_result = inject::inject(&final_text, &mut cb, &mut ks).await;
+        cost.timings.paste_ms = Some(paste_start.elapsed().as_millis() as u64);
+        if let Some(t0) = total_started_at {
+            cost.timings.total_ms = Some(t0.elapsed().as_millis() as u64);
+        }
         self.history.append(
             raw_for_history,
             final_text.clone(),
             preset_name,
-            cost.clone(),
+            cost,
         );
-        if let Err(e) = inject::inject(&final_text, &mut cb, &mut ks).await {
+        if let Err(e) = inject_result {
             tracing::warn!(error = %e, "process: inject failed");
             (self.on_event)(PipelineEvent::Error {
                 message: format!("inject: {e} (text saved to history)"),

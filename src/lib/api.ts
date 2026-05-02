@@ -78,11 +78,24 @@ export type HistoryEntry = {
   tts_model: string | null;
   tts_cost_usd: number | null;
   app_rule_name: string | null;
+  timings: Timings;
 };
 
 export type ContextPreview = {
   preview_60: string;
   char_count: number;
+};
+
+export type Timings = {
+  recording_ms?: number;
+  preprocess_ms?: number;
+  stt_ms?: number;
+  refine_ms?: number;
+  time_to_first_delta_ms?: number;
+  paste_ms?: number;
+  total_ms?: number;
+  ws_connect_ms?: number;
+  finalize_ms?: number;
 };
 
 export interface TtsSettings {

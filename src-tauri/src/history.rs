@@ -11,6 +11,41 @@ pub enum HistoryKind {
     Tts,
 }
 
+/// Per-stage latencies for a single dictation, in milliseconds. Every field
+/// is optional because the pipeline only fills in stages that actually ran
+/// (e.g. `refine_ms` is `None` when the active preset has `skip_refine`,
+/// `time_to_first_delta_ms` is `None` outside Live mode).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Timings {
+    /// Wall-clock from recording start (first hotkey press) to stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_ms: Option<u64>,
+    /// Downsample to 16 kHz mono + silence-aware splitting (no encoding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preprocess_ms: Option<u64>,
+    /// Sum of per-chunk encode + multipart upload + Whisper response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_ms: Option<u64>,
+    /// LLM round-trip (Clipboard mode) or full stream duration (Streaming).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refine_ms: Option<u64>,
+    /// Streaming only: refine start → first text delta arrival.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_delta_ms: Option<u64>,
+    /// Clipboard set + Ctrl+V + restore. Streaming/Live: total typing time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_ms: Option<u64>,
+    /// End-to-end from "user released hotkey" to "paste / stream done".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_ms: Option<u64>,
+    /// Live mode: WebSocket open + transcription_session.update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_connect_ms: Option<u64>,
+    /// Live mode: stop_recording → close (commit + flush window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalize_ms: Option<u64>,
+}
+
 impl Default for HistoryKind {
     fn default() -> Self { HistoryKind::Dictation }
 }
@@ -70,6 +105,8 @@ pub struct HistoryEntry {
     pub tts_cost_usd: Option<f32>,
     #[serde(default)]
     pub app_rule_name: Option<String>,
+    #[serde(default)]
+    pub timings: Timings,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -86,6 +123,7 @@ pub struct CostInfo {
     pub context_used: bool,
     pub context_chars: u32,
     pub app_rule_name: Option<String>,
+    pub timings: Timings,
 }
 
 /// SQLite-backed dictation history. Replaces an earlier rolling-200-entry
@@ -164,6 +202,7 @@ impl HistoryStore {
             tts_model: None,
             tts_cost_usd: None,
             app_rule_name: cost.app_rule_name,
+            timings: cost.timings,
         };
         let conn = self.conn.lock().unwrap();
         if let Err(e) = insert_one(&conn, &entry) {
@@ -195,6 +234,7 @@ impl HistoryStore {
             tts_model: Some(meta.model),
             tts_cost_usd: Some(meta.cost_usd),
             app_rule_name: None,
+            timings: Timings::default(),
         };
         let conn = self.conn.lock().unwrap();
         if let Err(e) = insert_one(&conn, &entry) {
@@ -252,7 +292,8 @@ impl HistoryStore {
                 tts_voice            TEXT,
                 tts_model            TEXT,
                 tts_cost_usd         REAL,
-                app_rule_name        TEXT
+                app_rule_name        TEXT,
+                timings_json         TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_history_timestamp
                 ON history(timestamp DESC);
@@ -268,6 +309,7 @@ impl HistoryStore {
             "ALTER TABLE history ADD COLUMN tts_model TEXT",
             "ALTER TABLE history ADD COLUMN tts_cost_usd REAL",
             "ALTER TABLE history ADD COLUMN app_rule_name TEXT",
+            "ALTER TABLE history ADD COLUMN timings_json TEXT",
         ] {
             match conn.execute(stmt, []) {
                 Ok(_) => {}
@@ -290,14 +332,15 @@ fn row_count(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 fn insert_one(conn: &Connection, e: &HistoryEntry) -> rusqlite::Result<()> {
+    let timings_json = serde_json::to_string(&e.timings).ok();
     conn.execute(
         r#"INSERT OR REPLACE INTO history (
             id, timestamp, raw, final_text, preset_name,
             audio_seconds, stt_cost_usd, stt_model,
             refine_model, refine_input_tokens, refine_output_tokens, refine_cost_usd,
             bytes_sent, bytes_received, context_used, context_chars,
-            kind, tts_chars, tts_voice, tts_model, tts_cost_usd, app_rule_name
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)"#,
+            kind, tts_chars, tts_voice, tts_model, tts_cost_usd, app_rule_name, timings_json
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)"#,
         params![
             e.id,
             e.timestamp as i64,
@@ -321,6 +364,7 @@ fn insert_one(conn: &Connection, e: &HistoryEntry) -> rusqlite::Result<()> {
             e.tts_model,
             e.tts_cost_usd.map(|v| v as f64),
             e.app_rule_name,
+            timings_json,
         ],
     )?;
     Ok(())
@@ -334,6 +378,7 @@ fn select_all(conn: &Connection) -> rusqlite::Result<Vec<HistoryEntry>> {
             refine_model, refine_input_tokens, refine_output_tokens, refine_cost_usd,
             bytes_sent, bytes_received, context_used, context_chars,
             kind, tts_chars, tts_voice, tts_model, tts_cost_usd, app_rule_name
+          , timings_json
           FROM history
           ORDER BY timestamp DESC, id DESC"#,
     )?;
@@ -364,6 +409,10 @@ fn select_all(conn: &Connection) -> rusqlite::Result<Vec<HistoryEntry>> {
             tts_model: r.get(19)?,
             tts_cost_usd: r.get::<_, Option<f64>>(20)?.map(|v| v as f32),
             app_rule_name: r.get(21)?,
+            timings: r
+                .get::<_, Option<String>>(22)?
+                .and_then(|s| serde_json::from_str::<Timings>(&s).ok())
+                .unwrap_or_default(),
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()

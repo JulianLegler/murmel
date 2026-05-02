@@ -79,6 +79,28 @@
     return `${(b / 1024 / 1024).toFixed(2)} MB`;
   }
 
+  function formatMs(ms: number): string {
+    if (ms < 1000) return `${ms} ms`;
+    return `${(ms / 1000).toFixed(2)} s`;
+  }
+
+  type Stage = { key: string; label: string; ms: number; color: string };
+
+  function timelineStages(t: HistoryEntry["timings"]): Stage[] {
+    const out: Stage[] = [];
+    if (t.recording_ms != null)  out.push({ key: "rec",  label: "Recording",  ms: t.recording_ms,  color: "var(--accent-cyan)" });
+    if (t.preprocess_ms != null) out.push({ key: "prep", label: "Preprocess", ms: t.preprocess_ms, color: "oklch(0.55 0.05 270)" });
+    if (t.stt_ms != null)        out.push({ key: "stt",  label: "STT",        ms: t.stt_ms,        color: "var(--accent-violet)" });
+    if (t.refine_ms != null)     out.push({ key: "ref",  label: "Refine",     ms: t.refine_ms,     color: "oklch(0.72 0.16 200)" });
+    if (t.paste_ms != null)      out.push({ key: "paste",label: "Paste",      ms: t.paste_ms,      color: "oklch(0.78 0.16 155)" });
+    if (t.finalize_ms != null)   out.push({ key: "fin",  label: "Finalize",   ms: t.finalize_ms,   color: "oklch(0.78 0.16 80)" });
+    return out;
+  }
+
+  function hasAnyTimings(t: HistoryEntry["timings"]): boolean {
+    return Object.values(t).some((v) => v != null);
+  }
+
   function entryTotal(e: HistoryEntry): number {
     return e.stt_cost_usd + (e.refine_cost_usd ?? 0) + (e.tts_cost_usd ?? 0);
   }
@@ -220,6 +242,53 @@
                 <span class="badge">{e.refine_input_tokens} in · {e.refine_output_tokens} out</span>
               {/if}
             </div>
+
+            {#if hasAnyTimings(e.timings)}
+              {@const stages = timelineStages(e.timings)}
+              {@const stageTotal = stages.reduce((s, x) => s + x.ms, 0)}
+              <section class="block perf">
+                <div class="block-head">
+                  <span class="block-label">Performance</span>
+                  {#if e.timings.total_ms != null}
+                    <span class="perf-total">end-to-end {formatMs(e.timings.total_ms)}</span>
+                  {/if}
+                </div>
+                {#if stages.length > 0 && stageTotal > 0}
+                  <div class="timeline" role="img" aria-label="Stage durations">
+                    {#each stages as s (s.key)}
+                      <span
+                        class="timeline-seg"
+                        title={`${s.label}: ${formatMs(s.ms)}`}
+                        style="flex: {s.ms} 0 0; background: {s.color};"
+                      ></span>
+                    {/each}
+                  </div>
+                {/if}
+                <div class="perf-grid">
+                  {#each stages as s (s.key)}
+                    <div class="perf-row">
+                      <span class="perf-dot" style="background: {s.color};"></span>
+                      <span class="perf-label">{s.label}</span>
+                      <span class="perf-ms tabular">{formatMs(s.ms)}</span>
+                    </div>
+                  {/each}
+                  {#if e.timings.ws_connect_ms != null}
+                    <div class="perf-row">
+                      <span class="perf-dot ghost"></span>
+                      <span class="perf-label">WS connect</span>
+                      <span class="perf-ms tabular">{formatMs(e.timings.ws_connect_ms)}</span>
+                    </div>
+                  {/if}
+                  {#if e.timings.time_to_first_delta_ms != null}
+                    <div class="perf-row">
+                      <span class="perf-dot ghost"></span>
+                      <span class="perf-label">First delta</span>
+                      <span class="perf-ms tabular">{formatMs(e.timings.time_to_first_delta_ms)}</span>
+                    </div>
+                  {/if}
+                </div>
+              </section>
+            {/if}
 
             {#if e.raw && e.raw !== e.final_text}
               <section class="block">
@@ -475,6 +544,50 @@
     background: oklch(0.78 0.16 80 / 0.18);
     color: oklch(0.85 0.18 80);
   }
+
+  /* Performance / timings panel */
+  .perf .block-head { align-items: baseline; }
+  .perf-total {
+    font-size: 11.5px;
+    color: var(--fg-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .timeline {
+    display: flex;
+    width: 100%;
+    height: 8px;
+    border-radius: var(--r-pill);
+    overflow: hidden;
+    background: var(--bg-3);
+    margin-top: 4px;
+  }
+  .timeline-seg { display: block; }
+  .timeline-seg:hover { filter: brightness(1.2); }
+  .perf-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 4px 16px;
+    margin-top: 8px;
+  }
+  .perf-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--fg-1);
+  }
+  .perf-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  .perf-dot.ghost {
+    background: transparent;
+    border: 1px dashed var(--fg-3);
+  }
+  .perf-label { flex: 1; min-width: 0; color: var(--fg-2); }
+  .perf-ms { color: var(--fg-1); font-variant-numeric: tabular-nums; }
 
   /* Expanded details */
   .details {
