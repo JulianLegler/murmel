@@ -6,6 +6,7 @@ mod secrets;
 mod stt;
 pub mod tts;
 pub mod playback;
+pub mod tts_service;
 mod refine;
 mod audio;
 mod context;
