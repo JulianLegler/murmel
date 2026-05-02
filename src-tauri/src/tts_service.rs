@@ -161,6 +161,10 @@ impl TtsService {
             let mut total_chars: u32 = 0;
             let mut total_bytes: u64 = 0;
             let mut started_playback = false;
+            // Tracks the failure (if any) so the post-loop code can emit a
+            // frontend error AFTER it logs accrued cost. None = success or
+            // user-initiated cancellation; Some = an error to surface.
+            let mut error_msg: Option<String> = None;
 
             for chunk in chunks {
                 if self.cancel.load(Ordering::Acquire) {
@@ -175,26 +179,28 @@ impl TtsService {
                         total_bytes += resp.bytes_received;
                         if let Err(e) = self.player.play(resp.mp3_bytes) {
                             tracing::warn!(error = %e, "playback failed");
-                            self.emit_error(&format!("Playback: {e}"));
-                            return;
+                            error_msg = Some(format!("Playback: {e}"));
+                            break;
                         }
                         if !started_playback {
                             started_playback = true;
                             self.set_state(TtsServiceState::Playing);
                         }
                     }
-                    Err(TtsError::Auth) => {
-                        self.emit_error("API-Key fehlt — in Settings setzen");
-                        return;
+                    Err(TtsError::Auth) | Err(TtsError::MissingKey) => {
+                        error_msg = Some("API-Key fehlt — in Settings setzen".into());
+                        break;
                     }
                     Err(e) => {
-                        self.emit_error(&format!("TTS: {e}"));
-                        return;
+                        error_msg = Some(format!("TTS: {e}"));
+                        break;
                     }
                 }
             }
 
-            // History: log even if cancelled, to surface accrued cost.
+            // Log accrued cost on every exit path — success, cancellation,
+            // or error after at least one chunk synthesised. Discarding it
+            // would hide real spend from the user.
             if total_chars > 0 {
                 let cost = pricing::tts_cost_usd(&model, total_chars);
                 self.history.append_tts(TtsMeta {
@@ -205,6 +211,11 @@ impl TtsService {
                     cost_usd: cost,
                     bytes_received: total_bytes,
                 });
+            }
+
+            if let Some(msg) = error_msg {
+                self.emit_error(&msg);
+                return;
             }
 
             // Wait for sink to drain before flipping back to Idle.
