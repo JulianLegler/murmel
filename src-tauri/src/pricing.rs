@@ -48,3 +48,54 @@ fn transcription_per_minute(model: &str) -> f32 {
         _ => 0.006,
     }
 }
+
+/// USD cost for an OpenAI TTS synthesis of `chars` characters.
+///
+/// Uses the simplified per-1M-character rate from OpenAI's public pricing
+/// page. The model's actual billing is split between input chars (cheap)
+/// and audio output tokens (expensive); the round per-char rate below
+/// matches OpenAI's "cost summary" examples for typical inputs and keeps
+/// `pricing.rs` table-driven like the chat/transcribe rates.
+///
+///   gpt-4o-mini-tts          : $15 / 1M chars
+///   tts-1                    : $15 / 1M chars
+///   tts-1-hd                 : $30 / 1M chars
+pub fn tts_cost_usd(model: &str, chars: u32) -> f32 {
+    let per_million = tts_per_million(model);
+    (chars as f32) * per_million / 1_000_000.0
+}
+
+fn tts_per_million(model: &str) -> f32 {
+    let stripped = model.strip_prefix("openai/").unwrap_or(model);
+    match stripped {
+        "gpt-4o-mini-tts" => 15.0,
+        "tts-1" => 15.0,
+        "tts-1-hd" => 30.0,
+        _ => 15.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tts_cost_known_model_is_per_char_rate() {
+        // 1000 chars at the gpt-4o-mini-tts rate of $15/1M chars = $0.015.
+        let cost = tts_cost_usd("gpt-4o-mini-tts", 1000);
+        assert!((cost - 0.015).abs() < 1e-6, "got {cost}");
+    }
+
+    #[test]
+    fn tts_cost_unknown_model_uses_fallback() {
+        // Falls back to the gpt-4o-mini-tts rate so we never crash
+        // and the user still sees a cost estimate.
+        let cost = tts_cost_usd("some-future-tts", 1000);
+        assert!(cost > 0.0);
+    }
+
+    #[test]
+    fn tts_cost_zero_chars_is_zero() {
+        assert_eq!(tts_cost_usd("gpt-4o-mini-tts", 0), 0.0);
+    }
+}
