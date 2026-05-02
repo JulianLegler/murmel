@@ -1,10 +1,39 @@
 <script lang="ts">
+  import { onDestroy, onMount } from "svelte";
   import { api, type Settings, type AppRule } from "$lib/api";
 
   let { settings = $bindable(), onchange }: { settings: Settings; onchange: () => void } = $props();
 
   let pickCountdown = $state<Record<string, number>>({});
-  let testResult = $state<Record<string, "match" | "miss" | null>>({});
+  let currentExe = $state<string | null>(null);
+  let pollHandle: ReturnType<typeof setInterval> | null = null;
+
+  onMount(() => {
+    const tick = async () => {
+      try {
+        currentExe = await api.foregroundExe();
+      } catch {
+        currentExe = null;
+      }
+    };
+    tick();
+    pollHandle = setInterval(tick, 500);
+  });
+
+  onDestroy(() => {
+    if (pollHandle !== null) clearInterval(pollHandle);
+  });
+
+  function ruleMatchesCurrent(rule: AppRule): boolean {
+    if (rule.is_default) return false;
+    const want = (rule.exe ?? "").trim().toLowerCase();
+    const got = (currentExe ?? "").toLowerCase();
+    return !!want && !!got && want === got;
+  }
+
+  let activeRule = $derived(
+    settings.app_rules.rules.find((r) => ruleMatchesCurrent(r)) ?? null,
+  );
 
   function add() {
     const r: AppRule = {
@@ -58,18 +87,6 @@
     }
   }
 
-  async function testMatch(rule: AppRule) {
-    if (!rule.exe) return;
-    const exe = await api.foregroundExe();
-    const want = rule.exe.toLowerCase();
-    const got = (exe ?? "").toLowerCase();
-    testResult[rule.id] = want && got && want === got ? "match" : "miss";
-    setTimeout(() => {
-      delete testResult[rule.id];
-      testResult = { ...testResult };
-    }, 4000);
-  }
-
   function isDuplicateExe(rule: AppRule): boolean {
     if (rule.is_default) return false;
     const target = (rule.exe ?? "").trim().toLowerCase();
@@ -98,13 +115,28 @@
   </button>
 </header>
 
+<div class="focus-banner">
+  <span class="focus-dot"></span>
+  {#if currentExe}
+    Currently focused: <code>{currentExe}</code>
+    {#if activeRule}
+      → matches rule <strong>{activeRule.name}</strong>
+    {:else}
+      → no rule matches (Default rule applies if set)
+    {/if}
+  {:else}
+    Currently focused: <em>Murmel itself or none</em> — switch to another window to see live matching.
+  {/if}
+</div>
+
 {#if settings.app_rules.rules.length === 0}
   <div class="empty">No rules yet — add one to bias Whisper for a specific app.</div>
 {:else}
   <div class="grid">
     {#each settings.app_rules.rules as rule (rule.id)}
       {@const dupe = isDuplicateExe(rule)}
-      <article class="rule" class:default={rule.is_default}>
+      {@const matches = ruleMatchesCurrent(rule)}
+      <article class="rule" class:default={rule.is_default} class:matching={matches}>
         <header class="rule-head">
           <input
             class="name-input"
@@ -113,6 +145,9 @@
             placeholder="Rule name"
           />
           <div class="head-actions">
+            {#if matches}
+              <span class="match-badge">● focused now</span>
+            {/if}
             {#if rule.is_default}
               <span class="default-badge">★ Default</span>
             {/if}
@@ -166,14 +201,6 @@
                 Pick from focused window (3s)
               {/if}
             </button>
-            <button class="chip" onclick={() => testMatch(rule)} disabled={!rule.exe}>
-              Test match
-            </button>
-            {#if testResult[rule.id] === "match"}
-              <span class="test-ok">✓ matches now</span>
-            {:else if testResult[rule.id] === "miss"}
-              <span class="test-miss">✗ no match</span>
-            {/if}
           </div>
           {#if dupe}
             <div class="error-line">Another rule already matches this .exe.</div>
@@ -411,15 +438,61 @@
   }
   .chip:disabled { opacity: 0.5; cursor: not-allowed; }
 
-  .test-ok {
-    color: var(--success);
-    font-size: 12px;
-    font-weight: 500;
+  .focus-banner {
+    margin-bottom: 16px;
+    padding: 10px 14px;
+    background: var(--bg-1);
+    border: 1px solid var(--line-1);
+    border-radius: var(--r-md);
+    font-size: 12.5px;
+    color: var(--fg-1);
+    display: flex;
+    align-items: center;
+    gap: 10px;
   }
-  .test-miss {
-    color: var(--danger);
+  .focus-banner code {
+    background: var(--bg-3);
+    color: var(--fg-0);
+    padding: 1px 6px;
+    border-radius: var(--r-sm);
+    font-family: var(--font-mono);
     font-size: 12px;
+  }
+  .focus-banner strong {
+    color: var(--fg-0);
+    font-weight: 600;
+  }
+  .focus-banner em { color: var(--fg-3); }
+  .focus-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent-violet);
+    box-shadow: 0 0 8px var(--accent-violet);
+    flex-shrink: 0;
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+
+  .match-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
     font-weight: 500;
+    padding: 4px 9px;
+    border-radius: var(--r-pill);
+    background: oklch(0.78 0.16 155 / 0.18);
+    color: oklch(0.85 0.18 155);
+  }
+  .rule.matching {
+    border-color: oklch(0.78 0.16 155 / 0.45);
+    box-shadow:
+      var(--inner-top),
+      0 0 0 1px oklch(0.78 0.16 155 / 0.25);
   }
 
   .error-line {
