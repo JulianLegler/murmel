@@ -96,9 +96,183 @@ fn find_pattern(chars: &[char], from: usize, until: usize, pat: &[char]) -> Opti
     last_match
 }
 
+use crate::secrets::SecretStore;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TtsError {
+    #[error("auth")]
+    Auth,
+    #[error("rate limited")]
+    RateLimited,
+    #[error("server error: {0}")]
+    Server(String),
+    #[error("network: {0}")]
+    Network(String),
+    #[error("missing api key")]
+    MissingKey,
+}
+
+#[derive(Clone)]
+pub struct TtsConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub voice: String,
+}
+
+pub struct TtsResponse {
+    pub mp3_bytes: Vec<u8>,
+    pub bytes_received: u64,
+    pub chars: u32,
+    pub model: String,
+    pub voice: String,
+}
+
+pub struct Tts {
+    client: reqwest::Client,
+    cfg: TtsConfig,
+    secrets: Option<Arc<dyn SecretStore>>,
+    key_name: Option<String>,
+}
+
+impl Tts {
+    pub fn new(cfg: TtsConfig) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap(),
+            cfg,
+            secrets: None,
+            key_name: None,
+        }
+    }
+
+    pub fn with_secret_source(mut self, secrets: Arc<dyn SecretStore>, key_name: &str) -> Self {
+        self.secrets = Some(secrets);
+        self.key_name = Some(key_name.to_string());
+        self
+    }
+
+    fn resolve_key(&self) -> Result<String, TtsError> {
+        if let (Some(s), Some(name)) = (&self.secrets, &self.key_name) {
+            match s.get(name) {
+                Ok(Some(k)) if !k.is_empty() => Ok(k),
+                _ => Err(TtsError::MissingKey),
+            }
+        } else if !self.cfg.api_key.is_empty() {
+            Ok(self.cfg.api_key.clone())
+        } else {
+            Err(TtsError::MissingKey)
+        }
+    }
+
+    pub async fn synthesize(&self, text: &str) -> Result<TtsResponse, TtsError> {
+        self.synthesize_with_retries(text, 2).await
+    }
+
+    async fn synthesize_with_retries(
+        &self,
+        text: &str,
+        max_retries: u32,
+    ) -> Result<TtsResponse, TtsError> {
+        let mut attempt = 0u32;
+        loop {
+            match self.synthesize_once(text).await {
+                Ok(r) => return Ok(r),
+                Err(TtsError::Auth) => return Err(TtsError::Auth),
+                Err(TtsError::RateLimited) if attempt < 1 => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    attempt += 1;
+                }
+                Err(TtsError::RateLimited) => return Err(TtsError::RateLimited),
+                Err(e @ TtsError::Server(_)) | Err(e @ TtsError::Network(_))
+                    if attempt < max_retries =>
+                {
+                    let backoff = if attempt == 0 { 1 } else { 3 };
+                    tokio::time::sleep(Duration::from_secs(backoff)).await;
+                    tracing::warn!(error = %e, attempt, "tts retrying");
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn synthesize_once(&self, text: &str) -> Result<TtsResponse, TtsError> {
+        let key = self.resolve_key()?;
+        let url = format!("{}/v1/audio/speech", self.cfg.base_url);
+        let body = serde_json::json!({
+            "model": self.cfg.model,
+            "voice": self.cfg.voice,
+            "input": text,
+            "response_format": "mp3"
+        });
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| TtsError::Network(e.to_string()))?;
+        match resp.status().as_u16() {
+            200 => {
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| TtsError::Network(e.to_string()))?;
+                let len = bytes.len() as u64;
+                Ok(TtsResponse {
+                    mp3_bytes: bytes.to_vec(),
+                    bytes_received: len,
+                    chars: text.chars().count() as u32,
+                    model: self.cfg.model.clone(),
+                    voice: self.cfg.voice.clone(),
+                })
+            }
+            401 => Err(TtsError::Auth),
+            429 => Err(TtsError::RateLimited),
+            s if s >= 500 => Err(TtsError::Server(format!("status {s}"))),
+            s => Err(TtsError::Server(format!("unexpected status {s}"))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mockito::Server;
+
+    fn cfg(url: String) -> TtsConfig {
+        TtsConfig {
+            base_url: url,
+            api_key: "sk-test".into(),
+            model: "gpt-4o-mini-tts".into(),
+            voice: "alloy".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn synth_success_returns_mp3_bytes() {
+        let mut s = Server::new_async().await;
+        let mp3_fake = vec![0xFF, 0xFB, 0x90, 0x44, 0x00];
+        let _m = s
+            .mock("POST", "/v1/audio/speech")
+            .with_status(200)
+            .with_header("content-type", "audio/mpeg")
+            .with_body(mp3_fake.clone())
+            .create_async()
+            .await;
+        let tts = Tts::new(cfg(s.url()));
+        let r = tts.synthesize("hello").await.unwrap();
+        assert_eq!(r.mp3_bytes, mp3_fake);
+        assert_eq!(r.bytes_received, mp3_fake.len() as u64);
+        assert_eq!(r.chars, 5);
+        assert_eq!(r.voice, "alloy");
+    }
 
     #[test]
     fn short_text_returns_one_chunk() {
