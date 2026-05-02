@@ -46,6 +46,14 @@ pub struct Player {
     state: Arc<AtomicU8>,
 }
 
+// cpal marks OutputStream !Send via a PhantomData<*mut ()>, but the
+// underlying WASAPI stream is safe to access across threads as long as
+// all mutable state is behind a Mutex — which it is (sink: Mutex<Option<Sink>>).
+// We promise by convention never to move the Player onto a thread while the
+// WASAPI callback is live without the Mutex guards in place.
+unsafe impl Send for Player {}
+unsafe impl Sync for Player {}
+
 impl Player {
     pub fn new() -> Result<Self, PlaybackError> {
         let (stream, handle) = OutputStream::try_default()

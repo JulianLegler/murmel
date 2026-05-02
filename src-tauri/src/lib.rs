@@ -203,6 +203,27 @@ fn get_context_preview(
     store.peek()
 }
 
+#[tauri::command]
+async fn tts_play_or_toggle(
+    service: tauri::State<'_, Arc<crate::tts_service::TtsService>>,
+) -> Result<(), String> {
+    service.handle_press_now();
+    Ok(())
+}
+
+#[tauri::command]
+fn tts_state_get(
+    service: tauri::State<'_, Arc<crate::tts_service::TtsService>>,
+) -> serde_json::Value {
+    let kind = match service.current_state() {
+        crate::tts_service::TtsServiceState::Idle => "idle",
+        crate::tts_service::TtsServiceState::Synthing => "synthing",
+        crate::tts_service::TtsServiceState::Playing => "playing",
+        crate::tts_service::TtsServiceState::Paused => "paused",
+    };
+    serde_json::json!({ "kind": kind })
+}
+
 /// Tray popover hides itself after a button is clicked. Called from the
 /// frontend at the end of action handlers (Open settings, Quit, …).
 #[tauri::command]
@@ -644,7 +665,9 @@ pub fn run() {
             get_context_preview,
             hide_tray_popover,
             show_settings_window,
-            quit_app
+            quit_app,
+            tts_play_or_toggle,
+            tts_state_get
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -869,6 +892,52 @@ pub fn run() {
                 Arc::new(std::sync::Mutex::new(None));
             let cancel_slot: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>> =
                 Arc::new(std::sync::OnceLock::new());
+
+            // TTS service. Player creation requires an audio output device;
+            // failure here is rare on Windows desktops. We expect() because
+            // the rest of the wiring (commands, state) needs a valid handle.
+            // If a user with no audio device complains, swap to a pattern
+            // that conditionally skips the registration below.
+            let player = Arc::new(
+                crate::playback::Player::new()
+                    .expect("tts player init failed — no audio output device"),
+            );
+            let tts_service = Arc::new(crate::tts_service::TtsService {
+                player: player.clone(),
+                state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                context: context_store.clone(),
+                settings: settings_arc.clone(),
+                history: history.clone(),
+                secrets: secrets.clone(),
+                app: app_handle.clone(),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                spawn_lock: std::sync::Mutex::new(()),
+            });
+            app.manage(tts_service.clone());
+
+            // 2nd hotkey: TTS readback. Reuses the same dispatcher.
+            let tts_hk = {
+                let g = settings_arc.blocking_lock();
+                g.tts.hotkey.clone()
+            };
+            let tts_rx = {
+                let d = dispatcher.lock().unwrap();
+                match d.0.register(&tts_hk) {
+                    Ok(rx) => Some(rx),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "tts hotkey registration failed");
+                        None
+                    }
+                }
+            };
+            if let Some(mut rx) = tts_rx {
+                let svc = tts_service.clone();
+                tokio::spawn(async move {
+                    while let Some(_ev) = rx.recv().await {
+                        svc.handle_press_now();
+                    }
+                });
+            }
 
             let recording_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let selection_prober: Arc<dyn SelectionProber> = {
