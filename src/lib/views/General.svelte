@@ -93,6 +93,37 @@
   </div>
 </section>
 
+<!-- Vorlesen -->
+<section class="card">
+  <header class="card-head">Vorlesen</header>
+  <div class="card-body">
+    <div class="row">
+      <div class="row-meta">
+        <div class="row-label">Stimme</div>
+        <div class="row-hint">OpenAI TTS-Stimme für die Vorlesefunktion.</div>
+      </div>
+      <div class="row-control">
+        <select class="select" bind:value={settings.tts.voice} onchange={onchange}>
+          {#each ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"] as v}
+            <option value={v}>{v}</option>
+          {/each}
+        </select>
+      </div>
+    </div>
+    <div class="row last">
+      <div class="row-meta">
+        <div class="row-label">Hotkey</div>
+        <div class="row-hint">Vorlesen-Bindung. Modifier ist Ctrl. Neustart erforderlich.</div>
+      </div>
+      <div class="row-control">
+        <span class="kbd">Ctrl</span>
+        <span class="plus">+</span>
+        <input class="input narrow" bind:value={settings.tts.hotkey.key} onchange={onchange} maxlength="10" />
+      </div>
+    </div>
+  </div>
+</section>
+
 <!-- Models -->
 <section class="card">
   <header class="card-head">Models</header>
