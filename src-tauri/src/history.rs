@@ -4,6 +4,30 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryKind {
+    Dictation,
+    Tts,
+}
+
+impl Default for HistoryKind {
+    fn default() -> Self { HistoryKind::Dictation }
+}
+
+#[derive(Debug, Clone)]
+pub struct TtsMeta {
+    /// The synthesised text. Stored in the `final_text` column for
+    /// uniformity with dictation entries (so the History UI shows it
+    /// without column branching).
+    pub text: String,
+    pub chars: u32,
+    pub voice: String,
+    pub model: String,
+    pub cost_usd: f32,
+    pub bytes_received: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: String,
@@ -34,6 +58,16 @@ pub struct HistoryEntry {
     pub context_used: bool,
     #[serde(default)]
     pub context_chars: u32,
+    #[serde(default)]
+    pub kind: HistoryKind,
+    #[serde(default)]
+    pub tts_chars: Option<u32>,
+    #[serde(default)]
+    pub tts_voice: Option<String>,
+    #[serde(default)]
+    pub tts_model: Option<String>,
+    #[serde(default)]
+    pub tts_cost_usd: Option<f32>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -121,10 +155,45 @@ impl HistoryStore {
             bytes_received: cost.bytes_received,
             context_used: cost.context_used,
             context_chars: cost.context_chars,
+            kind: HistoryKind::Dictation,
+            tts_chars: None,
+            tts_voice: None,
+            tts_model: None,
+            tts_cost_usd: None,
         };
         let conn = self.conn.lock().unwrap();
         if let Err(e) = insert_one(&conn, &entry) {
             tracing::warn!(error = %e, "history insert failed");
+        }
+    }
+
+    pub fn append_tts(&self, meta: TtsMeta) {
+        let entry = HistoryEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now_secs(),
+            raw: meta.text.clone(),
+            final_text: meta.text,
+            preset_name: None,
+            audio_seconds: 0.0,
+            stt_cost_usd: 0.0,
+            stt_model: None,
+            refine_model: None,
+            refine_input_tokens: None,
+            refine_output_tokens: None,
+            refine_cost_usd: None,
+            bytes_sent: 0,
+            bytes_received: meta.bytes_received,
+            context_used: false,
+            context_chars: 0,
+            kind: HistoryKind::Tts,
+            tts_chars: Some(meta.chars),
+            tts_voice: Some(meta.voice),
+            tts_model: Some(meta.model),
+            tts_cost_usd: Some(meta.cost_usd),
+        };
+        let conn = self.conn.lock().unwrap();
+        if let Err(e) = insert_one(&conn, &entry) {
+            tracing::warn!(error = %e, "history (tts) insert failed");
         }
     }
 
@@ -172,12 +241,35 @@ impl HistoryStore {
                 bytes_sent           INTEGER NOT NULL DEFAULT 0,
                 bytes_received       INTEGER NOT NULL DEFAULT 0,
                 context_used         INTEGER NOT NULL DEFAULT 0,
-                context_chars        INTEGER NOT NULL DEFAULT 0
+                context_chars        INTEGER NOT NULL DEFAULT 0,
+                kind                 TEXT NOT NULL DEFAULT 'dictation',
+                tts_chars            INTEGER,
+                tts_voice            TEXT,
+                tts_model            TEXT,
+                tts_cost_usd         REAL
             );
             CREATE INDEX IF NOT EXISTS idx_history_timestamp
                 ON history(timestamp DESC);
             "#,
-        )
+        )?;
+        // ALTER TABLE for upgrades from a pre-TTS schema. SQLite has no
+        // IF NOT EXISTS for columns, so we attempt each ADD COLUMN and
+        // swallow the "duplicate column" error.
+        for stmt in [
+            "ALTER TABLE history ADD COLUMN kind TEXT NOT NULL DEFAULT 'dictation'",
+            "ALTER TABLE history ADD COLUMN tts_chars INTEGER",
+            "ALTER TABLE history ADD COLUMN tts_voice TEXT",
+            "ALTER TABLE history ADD COLUMN tts_model TEXT",
+            "ALTER TABLE history ADD COLUMN tts_cost_usd REAL",
+        ] {
+            match conn.execute(stmt, []) {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
+                    if msg.contains("duplicate column name") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -196,8 +288,9 @@ fn insert_one(conn: &Connection, e: &HistoryEntry) -> rusqlite::Result<()> {
             id, timestamp, raw, final_text, preset_name,
             audio_seconds, stt_cost_usd, stt_model,
             refine_model, refine_input_tokens, refine_output_tokens, refine_cost_usd,
-            bytes_sent, bytes_received, context_used, context_chars
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"#,
+            bytes_sent, bytes_received, context_used, context_chars,
+            kind, tts_chars, tts_voice, tts_model, tts_cost_usd
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)"#,
         params![
             e.id,
             e.timestamp as i64,
@@ -215,6 +308,11 @@ fn insert_one(conn: &Connection, e: &HistoryEntry) -> rusqlite::Result<()> {
             e.bytes_received as i64,
             e.context_used as i32,
             e.context_chars as i64,
+            match e.kind { HistoryKind::Dictation => "dictation", HistoryKind::Tts => "tts" },
+            e.tts_chars,
+            e.tts_voice,
+            e.tts_model,
+            e.tts_cost_usd.map(|v| v as f64),
         ],
     )?;
     Ok(())
@@ -226,7 +324,8 @@ fn select_all(conn: &Connection) -> rusqlite::Result<Vec<HistoryEntry>> {
             id, timestamp, raw, final_text, preset_name,
             audio_seconds, stt_cost_usd, stt_model,
             refine_model, refine_input_tokens, refine_output_tokens, refine_cost_usd,
-            bytes_sent, bytes_received, context_used, context_chars
+            bytes_sent, bytes_received, context_used, context_chars,
+            kind, tts_chars, tts_voice, tts_model, tts_cost_usd
           FROM history
           ORDER BY timestamp DESC, id DESC"#,
     )?;
@@ -241,19 +340,21 @@ fn select_all(conn: &Connection) -> rusqlite::Result<Vec<HistoryEntry>> {
             stt_cost_usd: r.get::<_, f64>(6)? as f32,
             stt_model: r.get(7)?,
             refine_model: r.get(8)?,
-            refine_input_tokens: r
-                .get::<_, Option<i64>>(9)?
-                .map(|v| v as u32),
-            refine_output_tokens: r
-                .get::<_, Option<i64>>(10)?
-                .map(|v| v as u32),
-            refine_cost_usd: r
-                .get::<_, Option<f64>>(11)?
-                .map(|v| v as f32),
+            refine_input_tokens: r.get::<_, Option<i64>>(9)?.map(|v| v as u32),
+            refine_output_tokens: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+            refine_cost_usd: r.get::<_, Option<f64>>(11)?.map(|v| v as f32),
             bytes_sent: r.get::<_, i64>(12)? as u64,
             bytes_received: r.get::<_, i64>(13)? as u64,
             context_used: r.get::<_, i32>(14)? != 0,
             context_chars: r.get::<_, i64>(15)? as u32,
+            kind: match r.get::<_, String>(16)?.as_str() {
+                "tts" => HistoryKind::Tts,
+                _ => HistoryKind::Dictation,
+            },
+            tts_chars: r.get::<_, Option<i64>>(17)?.map(|v| v as u32),
+            tts_voice: r.get(18)?,
+            tts_model: r.get(19)?,
+            tts_cost_usd: r.get::<_, Option<f64>>(20)?.map(|v| v as f32),
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -400,5 +501,49 @@ mod tests {
         drop(store);
         let store2 = HistoryStore::open_at(&db, Some(&json)).unwrap();
         assert_eq!(store2.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn append_tts_round_trips_with_kind_marker() {
+        let (_d, s) = open_temp();
+        s.append("plain".into(), "Plain.".into(), None, CostInfo::default());
+        s.append_tts(TtsMeta {
+            text: "hello world".into(),
+            chars: 11,
+            voice: "alloy".into(),
+            model: "gpt-4o-mini-tts".into(),
+            cost_usd: 0.000165,
+            bytes_received: 4096,
+        });
+
+        let snap = s.snapshot();
+        assert_eq!(snap.len(), 2);
+
+        let dictation = snap.iter().find(|e| e.kind == HistoryKind::Dictation).unwrap();
+        assert_eq!(dictation.final_text, "Plain.");
+        assert!(dictation.tts_chars.is_none());
+
+        let tts = snap.iter().find(|e| e.kind == HistoryKind::Tts).unwrap();
+        assert_eq!(tts.tts_chars, Some(11));
+        assert_eq!(tts.tts_voice.as_deref(), Some("alloy"));
+        assert_eq!(tts.tts_model.as_deref(), Some("gpt-4o-mini-tts"));
+        assert!((tts.tts_cost_usd.unwrap() - 0.000165).abs() < 1e-9);
+        assert_eq!(tts.bytes_received, 4096);
+        assert_eq!(tts.final_text, "hello world");
+    }
+
+    #[test]
+    fn schema_migration_is_idempotent_on_existing_db() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("history.db");
+        // First open: applies fresh schema with new columns.
+        {
+            let s = HistoryStore::open_at(&db_path, None).unwrap();
+            s.append("a".into(), "a".into(), None, CostInfo::default());
+        }
+        // Second open: ALTER TABLE ADD COLUMN must not fail on already-present columns.
+        let s = HistoryStore::open_at(&db_path, None).unwrap();
+        assert_eq!(s.snapshot().len(), 1);
+        assert_eq!(s.snapshot()[0].kind, HistoryKind::Dictation);
     }
 }
