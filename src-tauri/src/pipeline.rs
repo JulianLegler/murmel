@@ -79,6 +79,11 @@ struct ActiveRecording {
     rec: Recorder,
     started: Instant,
     live: Option<LiveCtx>,
+    /// Signals the level-event ticker task to exit immediately. Without this,
+    /// the 33-ms `tick.tick()` branch can fire one more `Recording` event
+    /// after the recorder is dropped — that bounce reaches the on_event
+    /// closure and re-registers the global ESC hotkey we just released.
+    level_shutdown: tokio::sync::oneshot::Sender<()>,
 }
 
 impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
@@ -179,6 +184,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     if current.is_some() && self.cancel.swap(false, Ordering::AcqRel) {
                         if let Some(active) = current.take() {
                             tracing::info!("recording cancelled by user");
+                            let _ = active.level_shutdown.send(());
                             if let Some(live) = &active.live {
                                 live.session.close();
                             }
@@ -215,6 +221,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         self.cancel.store(false, Ordering::Release);
         self.tts_service.cancel_for_recording();
         let (lvl_tx, mut lvl_rx) = mpsc::unbounded_channel();
+        let (level_shutdown_tx, mut level_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let on_event_for_levels = self.on_event.clone();
         tokio::task::spawn_local(async move {
             let mut peak: f32 = 0.0;
@@ -222,6 +229,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = &mut level_shutdown_rx => break,
                     ev = lvl_rx.recv() => {
                         match ev {
                             Some(LevelEvent::Rms(v)) => { if v > peak { peak = v; } }
@@ -349,6 +358,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         bytes_sent,
                         bytes_received,
                     }),
+                    level_shutdown: level_shutdown_tx,
                 })
             }
             _ => {
@@ -360,12 +370,17 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     rec,
                     started: Instant::now(),
                     live: None,
+                    level_shutdown: level_shutdown_tx,
                 })
             }
         }
     }
 
     async fn stop_recording(self: Arc<Self>, active: ActiveRecording) {
+        // Stop the level-event ticker before any subsequent state event so
+        // it cannot bounce a stale `Recording` event past us and re-register
+        // the global ESC hotkey we are about to release.
+        let _ = active.level_shutdown.send(());
         let sample_rate = active.rec.sample_rate();
         let channels = active.rec.channels();
         let live = active.live;
