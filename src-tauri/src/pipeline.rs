@@ -63,6 +63,7 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
     secrets: Arc<dyn SecretStore>,
     selection_prober: Arc<dyn SelectionProber>,
     context_store: Arc<crate::context::ContextStore>,
+    tts_service: Arc<crate::tts_service::TtsService>,
     on_event: Arc<E>,
     cancel: Arc<AtomicBool>,
 }
@@ -90,6 +91,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         selection_prober: Arc<dyn SelectionProber>,
         context_store: Arc<crate::context::ContextStore>,
         on_event: E,
+        tts_service: Arc<crate::tts_service::TtsService>,
     ) -> Self {
         Self {
             stt,
@@ -99,6 +101,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             secrets,
             selection_prober,
             context_store,
+            tts_service,
             on_event: Arc::new(on_event),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -205,6 +208,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         paste_mode: PasteMode,
         device: Option<String>,
     ) -> Result<ActiveRecording, String> {
+        self.tts_service.cancel_for_recording();
         let (lvl_tx, mut lvl_rx) = mpsc::unbounded_channel();
         let on_event_for_levels = self.on_event.clone();
         tokio::task::spawn_local(async move {

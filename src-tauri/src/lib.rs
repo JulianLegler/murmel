@@ -1101,6 +1101,7 @@ pub fn run() {
                     }
                     let _ = app_handle.emit("pipeline", &ev);
                 },
+                tts_service.clone(),
             ));
             cancel_slot.set(pipeline.cancel_handle()).ok();
             if let Some(hk_rx) = hk_rx {
