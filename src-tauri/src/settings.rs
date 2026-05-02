@@ -81,6 +81,8 @@ pub struct Settings {
     #[serde(default)]
     pub tts: TtsSettings,
     pub presets: crate::presets::PresetStore,
+    #[serde(default)]
+    pub app_rules: crate::app_rules::AppRulesStore,
 }
 
 fn default_context_capture_enabled() -> bool {
@@ -114,6 +116,7 @@ impl Default for Settings {
             start_hidden: false,
             tts: TtsSettings::default(),
             presets,
+            app_rules: crate::app_rules::AppRulesStore::default(),
         }
     }
 }

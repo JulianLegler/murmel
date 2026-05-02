@@ -1,3 +1,5 @@
+mod app_rules;
+mod foreground;
 mod logging;
 mod migration;
 mod presets;
