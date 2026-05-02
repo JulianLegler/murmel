@@ -4,6 +4,7 @@ mod presets;
 mod settings;
 mod secrets;
 mod stt;
+pub mod tts;
 mod refine;
 mod audio;
 mod context;
