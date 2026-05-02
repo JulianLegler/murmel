@@ -49,6 +49,8 @@ impl RealtimeSession {
     pub async fn start(
         api_key: String,
         model: String,
+        language: Option<String>,
+        prompt: Option<String>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RealtimeEvent>), RealtimeError> {
         let url = "wss://api.openai.com/v1/realtime?intent=transcription";
         let mut request = url
@@ -76,11 +78,18 @@ impl RealtimeSession {
 
         // session.update with our preferred config: pcm16 mono 24 kHz, server VAD
         // so the server emits deltas live while the user is still speaking.
+        let mut transcription = serde_json::json!({ "model": model });
+        if let Some(lang) = language.as_deref().filter(|s| !s.is_empty() && *s != "auto") {
+            transcription["language"] = serde_json::Value::String(lang.to_string());
+        }
+        if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            transcription["prompt"] = serde_json::Value::String(p.to_string());
+        }
         let config = serde_json::json!({
             "type": "transcription_session.update",
             "session": {
                 "input_audio_format": "pcm16",
-                "input_audio_transcription": { "model": model },
+                "input_audio_transcription": transcription,
                 "turn_detection": {
                     "type": "server_vad",
                     "threshold": 0.5,

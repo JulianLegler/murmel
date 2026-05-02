@@ -70,7 +70,8 @@ impl Stt {
     }
 
     pub async fn transcribe(&self, wav: Vec<u8>) -> Result<String, SttError> {
-        self.transcribe_with_prompt(wav, None).await
+        self.transcribe_with_options(wav, None, self.cfg.language.as_deref())
+            .await
     }
 
     pub async fn transcribe_with_prompt(
@@ -78,19 +79,35 @@ impl Stt {
         wav: Vec<u8>,
         prompt: Option<&str>,
     ) -> Result<String, SttError> {
+        self.transcribe_with_options(wav, prompt, self.cfg.language.as_deref())
+            .await
+    }
+
+    pub async fn transcribe_with_options(
+        &self,
+        wav: Vec<u8>,
+        prompt: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<String, SttError> {
         let prompt_owned = prompt.map(|s| s.to_string());
-        self.transcribe_with_retries(wav, prompt_owned, 2).await
+        let lang_owned = language.map(|s| s.to_string());
+        self.transcribe_with_retries(wav, prompt_owned, lang_owned, 2)
+            .await
     }
 
     async fn transcribe_with_retries(
         &self,
         wav: Vec<u8>,
         prompt: Option<String>,
+        language: Option<String>,
         max_retries: u32,
     ) -> Result<String, SttError> {
         let mut attempt = 0u32;
         loop {
-            match self.transcribe_once(wav.clone(), prompt.as_deref()).await {
+            match self
+                .transcribe_once(wav.clone(), prompt.as_deref(), language.as_deref())
+                .await
+            {
                 Ok(t) => return Ok(t),
                 Err(SttError::Auth) => return Err(SttError::Auth),
                 Err(SttError::RateLimited) if attempt < 1 => {
@@ -115,6 +132,7 @@ impl Stt {
         &self,
         wav: Vec<u8>,
         prompt: Option<&str>,
+        language: Option<&str>,
     ) -> Result<String, SttError> {
         let key = self.resolve_key()?;
         let url = format!("{}/v1/audio/transcriptions", self.cfg.base_url);
@@ -127,8 +145,10 @@ impl Stt {
                     .mime_str("audio/wav")
                     .unwrap(),
             );
-        if let Some(lang) = &self.cfg.language {
-            form = form.text("language", lang.clone());
+        if let Some(lang) = language {
+            if !lang.is_empty() && lang != "auto" {
+                form = form.text("language", lang.to_string());
+            }
         }
         if let Some(p) = prompt {
             if !p.trim().is_empty() {

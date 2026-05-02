@@ -84,6 +84,13 @@ struct ActiveRecording {
     /// after the recorder is dropped — that bounce reaches the on_event
     /// closure and re-registers the global ESC hotkey we just released.
     level_shutdown: tokio::sync::oneshot::Sender<()>,
+    /// Snapshotted at recording start: merged glossary text from the matched
+    /// app-rule and the default rule, and the effective language code (after
+    /// applying app-rule > default-rule > global-setting precedence). For
+    /// buffered modes these flow into `process()`; for Live mode they are
+    /// already attached to the running realtime session.
+    glossary: String,
+    effective_language: Option<String>,
 }
 
 impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
@@ -220,6 +227,26 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         // new recording.
         self.cancel.store(false, Ordering::Release);
         self.tts_service.cancel_for_recording();
+
+        // Sample the foreground app once and resolve the matching rule.
+        // PTT does not steal focus, so the foreground here is the user's
+        // intended target app.
+        let foreground_exe = crate::foreground::focused_exe_name();
+        let (resolved, global_lang) = {
+            let s = self.settings.lock().await;
+            let r = crate::app_rules::resolve(&s.app_rules, foreground_exe.as_deref());
+            let g = (s.language != "auto").then(|| s.language.clone());
+            (r, g)
+        };
+        let effective_language = resolved.language.or(global_lang);
+        let glossary = resolved.glossary;
+        tracing::info!(
+            exe = ?foreground_exe,
+            language = ?effective_language,
+            glossary_len = glossary.len(),
+            "app rule resolved"
+        );
+
         let (lvl_tx, mut lvl_rx) = mpsc::unbounded_channel();
         let (level_shutdown_tx, mut level_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let on_event_for_levels = self.on_event.clone();
@@ -260,9 +287,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     tracing::info!("live: context captured but Live mode does not use it");
                 }
                 let model = "gpt-4o-mini-transcribe".to_string();
-                let (session, mut events) = RealtimeSession::start(key, model)
-                    .await
-                    .map_err(|e| format!("realtime: {e}"))?;
+                let live_prompt = if glossary.is_empty() { None } else { Some(glossary.clone()) };
+                let (session, mut events) =
+                    RealtimeSession::start(key, model, effective_language.clone(), live_prompt)
+                        .await
+                        .map_err(|e| format!("realtime: {e}"))?;
                 let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<i16>>();
                 let rec = Recorder::start_with_chunk_sink(device.as_deref(), lvl_tx, Some(chunk_tx))
                     .map_err(|e| format!("microphone: {e}"))?;
@@ -359,6 +388,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         bytes_received,
                     }),
                     level_shutdown: level_shutdown_tx,
+                    glossary,
+                    effective_language,
                 })
             }
             _ => {
@@ -371,6 +402,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     started: Instant::now(),
                     live: None,
                     level_shutdown: level_shutdown_tx,
+                    glossary,
+                    effective_language,
                 })
             }
         }
@@ -426,8 +459,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             return;
         }
         let me = self.clone();
+        let glossary = active.glossary;
+        let effective_language = active.effective_language;
         tokio::task::spawn_local(async move {
-            me.process(samples, sample_rate, channels).await;
+            me.process(samples, sample_rate, channels, glossary, effective_language)
+                .await;
         });
         tracing::info!("process task spawned");
     }
@@ -441,12 +477,27 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         }
     }
 
-    async fn process(self: Arc<Self>, samples: Vec<i16>, sample_rate: u32, channels: u16) {
+    async fn process(
+        self: Arc<Self>,
+        samples: Vec<i16>,
+        sample_rate: u32,
+        channels: u16,
+        glossary: String,
+        effective_language: Option<String>,
+    ) {
         tracing::info!(samples = samples.len(), "process: starting");
         let captured = self.context_store.take();
-        let whisper_prompt: Option<String> = captured
-            .as_ref()
-            .map(|c| crate::context::truncate_for_whisper_prompt(&c.text));
+        let whisper_prompt: Option<String> = match (
+            !glossary.is_empty(),
+            captured.as_ref().map(|c| {
+                crate::context::truncate_for_whisper_prompt(&c.text)
+            }),
+        ) {
+            (false, None) => None,
+            (true, None) => Some(glossary.clone()),
+            (false, Some(c)) => Some(c),
+            (true, Some(c)) => Some(format!("{glossary}\n\n{c}")),
+        };
         let refine_ctx_owned: Option<String> = captured.as_ref().map(|c| c.text.clone());
         let context_chars: u32 = captured
             .as_ref()
@@ -520,7 +571,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             );
             let text = match self
                 .stt
-                .transcribe_with_prompt(wav, whisper_prompt.as_deref())
+                .transcribe_with_options(
+                    wav,
+                    whisper_prompt.as_deref(),
+                    effective_language.as_deref(),
+                )
                 .await
             {
                 Ok(t) => {
