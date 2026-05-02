@@ -113,35 +113,37 @@ Default model `gpt-4o-mini-tts` (newest, best quality/cost). Voice list (fronten
 Add per-model TTS rate. `gpt-4o-mini-tts` charges per audio token (output). For the simplified history-cost display we use the per-character approximation from OpenAI's pricing page (current public rate as of writing: `$0.60/1M input chars + $12/1M audio tokens`, ≈ a fixed per-character cost — exact formula verified during implementation against the model's published pricing page). Add a `tts_cost(model, chars: u32) -> f64` function, table-driven.
 
 #### `history.rs`
-Add a `kind` discriminator and a `tts` sub-record:
+History is SQLite-backed (`history.db` in `%APPDATA%\murmel\`). Schema changes:
+
+1. Add a `kind` column (`TEXT NOT NULL DEFAULT 'dictation'`) to discriminate `dictation` vs `tts` rows.
+2. Add nullable TTS-specific columns: `tts_chars INTEGER`, `tts_voice TEXT`, `tts_model TEXT`, `tts_cost_usd REAL`.
+3. Migration: `apply_schema` runs `ALTER TABLE history ADD COLUMN ...` for each new column, ignoring "duplicate column" errors so it's idempotent on existing DBs.
+
+`HistoryEntry` and `CostInfo` get the new fields with `#[serde(default)]` and `Option<T>` types so they're absent for dictation rows. `HistoryStore::append_tts(meta: TtsMeta)` is a separate entry-point that writes a `kind='tts'` row with `raw`/`final_text` set to the synthesised text and the dictation-specific columns left at default. `select_all` reads the new columns and routes them into the typed entry.
 
 ```rust
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryKind {
-    #[default] Dictation,
+    Dictation,
     Tts,
 }
 
+impl Default for HistoryKind {
+    fn default() -> Self { HistoryKind::Dictation }
+}
+
 pub struct TtsMeta {
+    pub text: String,
     pub chars: u32,
     pub voice: String,
     pub model: String,
-    pub cost_usd: f64,
+    pub cost_usd: f32,
     pub bytes_received: u64,
-}
-
-pub struct HistoryEntry {
-    /* ...existing fields, all wrapped in Option or made #[serde(default)]
-       where they only apply to Dictation kind ... */
-    #[serde(default)]
-    pub kind: HistoryKind,
-    #[serde(default)]
-    pub tts: Option<TtsMeta>,
 }
 ```
 
-All new fields are `#[serde(default)]` — old `history.json` entries continue to deserialize as `Dictation`.
+Old rows (no `kind` column written) get `'dictation'` from the `DEFAULT` clause; in-flight reads of pre-migration JSON-imported entries get `Default::default()` from the Rust side.
 
 #### `lib.rs`
 - Construct one `Player` and one `TtsService` at startup; store in app state.
@@ -200,7 +202,7 @@ press
       Paused    → player.resume(), state = Playing, emit tts_state(playing)
 
 synth task:
-  1. read context text from ContextStore (peek, do not drain)
+  1. read context text via ContextStore::peek_text() (NOT take() — TTS does not consume context)
   2. chunk if > 4096 chars
   3. for each chunk: tts.synthesize(...) → bytes
         check cancel_flag — if set, abort, but still log accrued cost to history
@@ -242,7 +244,7 @@ Hotkey: rebind uses the same path as the dictation hotkey rebind (re-register vi
 - `tts.rs`: mockito tests for success, 401 (no retry), 429 (retry), 5xx+retry, network error, empty body. Mirrors `stt::tests`. **Must use `--test-threads=1`** because of shared mockito-server lifecycle.
 - `tts_service` state machine: pure `handle_press(state, has_context) -> Action` tested against a table covering every (state × has_context × press) combination.
 - `pricing.rs`: assert `tts_cost("gpt-4o-mini-tts", 1000) ≈ <expected>` against current rate.
-- `history.rs`: deserialize a fixture old (pre-`kind`) entry and a new TTS entry from JSON; assert both round-trip.
+- `history.rs`: open a temp DB, insert one dictation + one TTS entry via `append`/`append_tts`, snapshot, assert both round-trip with correct `kind`. Assert idempotent schema migration: open, write, close, re-open same DB without errors.
 - `playback.rs`: pure helpers (e.g. chunk-boundary splitter for long text) get unit tests. The `rodio` wrapper itself is verified manually via `tauri dev`.
 - Integration (recording cancels TTS, hotkey rebind): manual smoke test via `tauri dev`, no unit test.
 
