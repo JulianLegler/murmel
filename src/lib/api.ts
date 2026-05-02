@@ -20,6 +20,19 @@ export type HotkeyBinding = {
 
 export type PasteMode = "clipboard" | "streaming" | "live";
 
+export type AppRule = {
+  id: string;
+  name: string;
+  exe: string | null;
+  glossary: string;
+  language: string | null;
+  is_default: boolean;
+};
+
+export type AppRulesStore = {
+  rules: AppRule[];
+};
+
 export type Settings = {
   version: number;
   hotkey: HotkeyBinding;
@@ -39,6 +52,7 @@ export type Settings = {
   start_hidden: boolean;
   presets: PresetStore;
   tts: TtsSettings;
+  app_rules: AppRulesStore;
 };
 
 export type HistoryKind = "dictation" | "tts";
@@ -109,4 +123,16 @@ export const api = {
   quitApp: () => invoke<void>("quit_app"),
   ttsPlayOrToggle: () => invoke<void>("tts_play_or_toggle"),
   ttsStateGet: () => invoke<TtsState>("tts_state_get"),
+  appRulesList: () => invoke<AppRule[]>("app_rules_list"),
+  appRulesCreate: (rule: AppRule) =>
+    invoke<string>("app_rules_create", { rule }),
+  appRulesUpdate: (id: string, rule: AppRule) =>
+    invoke<void>("app_rules_update", { id, rule }),
+  appRulesDelete: (id: string) =>
+    invoke<void>("app_rules_delete", { id }),
+  appRulesSetDefault: (id: string) =>
+    invoke<void>("app_rules_set_default", { id }),
+  foregroundExe: () => invoke<string | null>("foreground_exe"),
+  appRulesTestMatch: (id: string) =>
+    invoke<boolean>("app_rules_test_match", { id }),
 };

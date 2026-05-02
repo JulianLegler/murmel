@@ -199,6 +199,93 @@ fn clear_context(
 }
 
 #[tauri::command]
+async fn app_rules_list(state: tauri::State<'_, AppState>) -> Result<Vec<crate::app_rules::AppRule>, String> {
+    Ok(state.settings.lock().await.app_rules.rules.clone())
+}
+
+#[tauri::command]
+async fn app_rules_create(
+    rule: crate::app_rules::AppRule,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let mut s = state.settings.lock().await;
+    let id = s.app_rules.create(rule).map_err(|e| e.to_string())?;
+    let path = Settings::config_path().map_err(|e| e.to_string())?;
+    s.save(&path).map_err(|e| e.to_string())?;
+    let _ = app.emit("app_rules_changed", ());
+    Ok(id)
+}
+
+#[tauri::command]
+async fn app_rules_update(
+    id: String,
+    rule: crate::app_rules::AppRule,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let mut s = state.settings.lock().await;
+    s.app_rules.update(&id, rule).map_err(|e| e.to_string())?;
+    let path = Settings::config_path().map_err(|e| e.to_string())?;
+    s.save(&path).map_err(|e| e.to_string())?;
+    let _ = app.emit("app_rules_changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn app_rules_delete(
+    id: String,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let mut s = state.settings.lock().await;
+    s.app_rules.delete(&id).map_err(|e| e.to_string())?;
+    let path = Settings::config_path().map_err(|e| e.to_string())?;
+    s.save(&path).map_err(|e| e.to_string())?;
+    let _ = app.emit("app_rules_changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn app_rules_set_default(
+    id: String,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let mut s = state.settings.lock().await;
+    s.app_rules.set_default(&id).map_err(|e| e.to_string())?;
+    let path = Settings::config_path().map_err(|e| e.to_string())?;
+    s.save(&path).map_err(|e| e.to_string())?;
+    let _ = app.emit("app_rules_changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn foreground_exe() -> Option<String> {
+    crate::foreground::focused_exe_name()
+}
+
+#[tauri::command]
+async fn app_rules_test_match(
+    id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    let exe = crate::foreground::focused_exe_name();
+    let s = state.settings.lock().await;
+    let rule = s
+        .app_rules
+        .rules
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| "rule not found".to_string())?;
+    let matches = match (rule.exe.as_deref(), exe.as_deref()) {
+        (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
+        _ => false,
+    };
+    Ok(matches)
+}
+
+#[tauri::command]
 fn get_context_preview(
     store: tauri::State<'_, Arc<crate::context::ContextStore>>,
 ) -> Option<crate::context::ContextPreview> {
@@ -669,7 +756,14 @@ pub fn run() {
             show_settings_window,
             quit_app,
             tts_play_or_toggle,
-            tts_state_get
+            tts_state_get,
+            app_rules_list,
+            app_rules_create,
+            app_rules_update,
+            app_rules_delete,
+            app_rules_set_default,
+            foreground_exe,
+            app_rules_test_match
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();

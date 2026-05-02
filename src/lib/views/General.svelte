@@ -56,7 +56,7 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Language</div>
-        <div class="row-hint">Auto-detects per recording.</div>
+        <div class="row-hint">Auto-detects per recording. Used when no app rule overrides it.</div>
       </div>
       <div class="row-control">
         <select class="select" bind:value={settings.language} onchange={onchange}>

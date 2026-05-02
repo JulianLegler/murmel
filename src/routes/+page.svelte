@@ -6,6 +6,7 @@
   import General from "$lib/views/General.svelte";
   import Keys from "$lib/views/Keys.svelte";
   import Presets from "$lib/views/Presets.svelte";
+  import AppRules from "$lib/views/AppRules.svelte";
   import History from "$lib/views/History.svelte";
   import Analytics from "$lib/views/Analytics.svelte";
   import FirstRun from "$lib/views/FirstRun.svelte";
@@ -15,6 +16,7 @@
     | "general"
     | "keys"
     | "presets"
+    | "app-rules"
     | "history"
     | "analytics";
 
@@ -47,6 +49,7 @@
     { id: "general", label: "General", icon: "settings" },
     { id: "keys", label: "API Keys", icon: "key" },
     { id: "presets", label: "Presets", icon: "layers" },
+    { id: "app-rules", label: "App Rules", icon: "apps" },
     { id: "history", label: "History", icon: "history" },
     { id: "analytics", label: "Usage & cost", icon: "chart" },
   ];
@@ -56,6 +59,7 @@
     general: "General",
     keys: "API Keys",
     presets: "Presets",
+    "app-rules": "App Rules",
     history: "History",
     analytics: "Usage & cost",
   };
@@ -101,6 +105,13 @@
                   <path d="M8 2L1.5 5.5L8 9L14.5 5.5L8 2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
                   <path d="M1.5 10.5L8 14L14.5 10.5" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
                 </svg>
+              {:else if item.icon === "apps"}
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                  <rect x="2" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                  <rect x="9" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                  <rect x="2" y="9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                  <rect x="9" y="9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.3" />
+                </svg>
               {:else if item.icon === "history"}
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
                   <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.3" />
@@ -131,6 +142,8 @@
           <Keys />
         {:else if tab === "presets"}
           <Presets bind:settings={settings} onchange={save} />
+        {:else if tab === "app-rules"}
+          <AppRules bind:settings={settings} onchange={save} />
         {:else if tab === "history"}
           <History />
         {:else}
