@@ -932,7 +932,7 @@ pub fn run() {
             };
             if let Some(mut rx) = tts_rx {
                 let svc = tts_service.clone();
-                tokio::spawn(async move {
+                tauri::async_runtime::spawn(async move {
                     while let Some(_ev) = rx.recv().await {
                         svc.handle_press_now();
                     }
