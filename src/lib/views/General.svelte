@@ -113,10 +113,12 @@
     <div class="row last">
       <div class="row-meta">
         <div class="row-label">Hotkey</div>
-        <div class="row-hint">Vorlesen-Bindung. Modifier ist Ctrl. Neustart erforderlich.</div>
+        <div class="row-hint">Vorlesen-Bindung. Modifier sind Ctrl + Shift. Neustart erforderlich.</div>
       </div>
       <div class="row-control">
         <span class="kbd">Ctrl</span>
+        <span class="plus">+</span>
+        <span class="kbd">Shift</span>
         <span class="plus">+</span>
         <input class="input narrow" bind:value={settings.tts.hotkey.key} onchange={onchange} maxlength="10" />
       </div>
