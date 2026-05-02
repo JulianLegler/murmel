@@ -54,6 +54,12 @@ impl ContextStore {
             .as_ref()
             .map(|c| preview_of(&c.text))
     }
+
+    /// Like `peek` but returns the full captured text. Used by TTS, which
+    /// reads the whole context aloud and must not consume it.
+    pub fn peek_text(&self) -> Option<String> {
+        self.inner.lock().unwrap().as_ref().map(|c| c.text.clone())
+    }
 }
 
 impl Default for ContextStore {
@@ -229,5 +235,21 @@ mod tests {
         assert!(m.starts_with("Kontext, auf den sich der Nutzer"));
         assert!(m.ends_with("hello"));
         assert!(m.contains("\n\nhello"));
+    }
+
+    #[test]
+    fn peek_text_returns_full_text_without_consuming() {
+        let s = ContextStore::new();
+        s.set(ctx("hello world"));
+        assert_eq!(s.peek_text().as_deref(), Some("hello world"));
+        assert!(s.is_set(), "peek_text must not consume");
+        // Can be called repeatedly.
+        assert_eq!(s.peek_text().as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn peek_text_returns_none_when_empty() {
+        let s = ContextStore::new();
+        assert_eq!(s.peek_text(), None);
     }
 }
