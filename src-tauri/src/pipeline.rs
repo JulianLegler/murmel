@@ -208,6 +208,11 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         paste_mode: PasteMode,
         device: Option<String>,
     ) -> Result<ActiveRecording, String> {
+        // Clear any stale cancel signal accumulated from ESC presses while
+        // no recording was active. Without this, a leftover `true` would
+        // cause the run_loop's 1 s timeout branch to instantly cancel this
+        // new recording.
+        self.cancel.store(false, Ordering::Release);
         self.tts_service.cancel_for_recording();
         let (lvl_tx, mut lvl_rx) = mpsc::unbounded_channel();
         let on_event_for_levels = self.on_event.clone();
