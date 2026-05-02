@@ -38,6 +38,7 @@ export type Settings = {
   idle_minimize_timeout_ms: number;
   start_hidden: boolean;
   presets: PresetStore;
+  tts: TtsSettings;
 };
 
 export type HistoryEntry = {
@@ -61,6 +62,19 @@ export type ContextPreview = {
   preview_60: string;
   char_count: number;
 };
+
+export interface TtsSettings {
+  voice: string;
+  model: string;
+  hotkey: HotkeyBinding;
+}
+
+export type TtsState =
+  | { kind: "idle" }
+  | { kind: "synthing" }
+  | { kind: "playing" }
+  | { kind: "paused" }
+  | { kind: "error"; message: string };
 
 export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
@@ -86,4 +100,6 @@ export const api = {
   hideTrayPopover: () => invoke<void>("hide_tray_popover"),
   showSettingsWindow: () => invoke<void>("show_settings_window"),
   quitApp: () => invoke<void>("quit_app"),
+  ttsPlayOrToggle: () => invoke<void>("tts_play_or_toggle"),
+  ttsStateGet: () => invoke<TtsState>("tts_state_get"),
 };
