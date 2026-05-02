@@ -41,6 +41,8 @@ export type Settings = {
   tts: TtsSettings;
 };
 
+export type HistoryKind = "dictation" | "tts";
+
 export type HistoryEntry = {
   id: string;
   timestamp: number;
@@ -56,6 +58,11 @@ export type HistoryEntry = {
   refine_cost_usd: number | null;
   bytes_sent: number;
   bytes_received: number;
+  kind?: HistoryKind;
+  tts_chars: number | null;
+  tts_voice: string | null;
+  tts_model: string | null;
+  tts_cost_usd: number | null;
 };
 
 export type ContextPreview = {

@@ -20,7 +20,7 @@
     return new Date(d.getFullYear(), d.getMonth() + 1, 0);
   }
   function entryTotal(e: HistoryEntry): number {
-    return e.stt_cost_usd + (e.refine_cost_usd ?? 0);
+    return e.stt_cost_usd + (e.refine_cost_usd ?? 0) + (e.tts_cost_usd ?? 0);
   }
 
   const now = new Date();
@@ -80,12 +80,12 @@
   });
   const days30MaxCost = $derived(Math.max(0.0001, ...days30.map((d) => d.cost)));
 
-  // By-model: aggregate STT and Refine costs separately so e.g. switching
-  // refine providers shows clearly. Keyed by `${role}:${name}`.
-  type ModelRow = { key: string; role: "STT" | "Refine"; name: string; cost: number };
+  // By-model: aggregate STT, Refine, and TTS costs separately so e.g.
+  // switching refine providers shows clearly. Keyed by `${role}:${name}`.
+  type ModelRow = { key: string; role: "STT" | "Refine" | "TTS"; name: string; cost: number };
   const byModel = $derived.by<ModelRow[]>(() => {
     const map = new Map<string, ModelRow>();
-    const bump = (role: "STT" | "Refine", name: string | null, cost: number) => {
+    const bump = (role: "STT" | "Refine" | "TTS", name: string | null, cost: number) => {
       if (!name || cost <= 0) return;
       const key = `${role}:${name}`;
       const cur = map.get(key);
@@ -95,6 +95,7 @@
     for (const e of monthEntries) {
       bump("STT", e.stt_model, e.stt_cost_usd);
       bump("Refine", e.refine_model, e.refine_cost_usd ?? 0);
+      bump("TTS", e.tts_model, e.tts_cost_usd ?? 0);
     }
     return Array.from(map.values()).sort((a, b) => b.cost - a.cost);
   });
@@ -219,7 +220,7 @@
       <ul class="rows">
         {#each byModel as m (m.key)}
           <li class="row">
-            <span class="role-chip" class:refine={m.role === "Refine"}>{m.role}</span>
+            <span class="role-chip" class:refine={m.role === "Refine"} class:tts={m.role === "TTS"}>{m.role}</span>
             <span class="row-name mono">{m.name}</span>
             <div class="row-bar-wrap">
               <div
@@ -451,6 +452,10 @@
   .role-chip.refine {
     background: oklch(0.68 0.20 295 / 0.18);
     color: oklch(0.82 0.20 295);
+  }
+  .role-chip.tts {
+    background: oklch(0.78 0.16 155 / 0.18);
+    color: oklch(0.85 0.18 155);
   }
   .preset-dot {
     width: 6px;

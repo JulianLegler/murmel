@@ -23,7 +23,7 @@
   }
 
   function entryTotal(e: HistoryEntry): number {
-    return e.stt_cost_usd + (e.refine_cost_usd ?? 0);
+    return e.stt_cost_usd + (e.refine_cost_usd ?? 0) + (e.tts_cost_usd ?? 0);
   }
 
   function wordCount(s: string): number {

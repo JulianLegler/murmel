@@ -80,7 +80,7 @@
   }
 
   function entryTotal(e: HistoryEntry): number {
-    return e.stt_cost_usd + (e.refine_cost_usd ?? 0);
+    return e.stt_cost_usd + (e.refine_cost_usd ?? 0) + (e.tts_cost_usd ?? 0);
   }
 
   function preview(e: HistoryEntry): string {
@@ -206,7 +206,11 @@
                 <span class="badge">↑ {formatBytes(e.bytes_sent)} · ↓ {formatBytes(e.bytes_received)}</span>
               {/if}
               <span class="badge">
-                STT {formatCost(e.stt_cost_usd)}{#if e.refine_cost_usd != null} · Refine {formatCost(e.refine_cost_usd)}{/if}
+                {#if e.kind === "tts"}
+                  TTS {e.tts_chars ?? 0} chars · {formatCost(e.tts_cost_usd ?? 0)}
+                {:else}
+                  STT {formatCost(e.stt_cost_usd)}{#if e.refine_cost_usd != null} · Refine {formatCost(e.refine_cost_usd)}{/if}
+                {/if}
               </span>
               {#if e.refine_input_tokens != null && e.refine_output_tokens != null}
                 <span class="badge">{e.refine_input_tokens} in · {e.refine_output_tokens} out</span>
