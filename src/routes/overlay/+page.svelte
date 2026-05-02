@@ -1,7 +1,7 @@
 <script lang="ts">
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
-  import { api, type Preset, type Settings, type ContextPreview } from "$lib/api";
+  import { api, type Preset, type Settings, type ContextPreview, type TtsState } from "$lib/api";
 
   type Ev =
     | { kind: "selection_detected"; chars: number }
@@ -37,7 +37,9 @@
   let lastReportedWidth = 0;
   let resizeObserver: ResizeObserver | null = null;
   let menuEl = $state<HTMLDivElement | null>(null);
-  let stripEl = $state<HTMLButtonElement | null>(null);
+  let stripEl = $state<HTMLDivElement | null>(null);
+  let ttsState = $state<TtsState>({ kind: "idle" });
+  let unlistenTts: (() => void) | null = null;
   let contextPreview = $state<ContextPreview | null>(null);
   let stripExpanded = $state(false);
   let collapseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -252,6 +254,20 @@
       if (!menuOpen) api.setOverlayExpanded(false).catch(() => {});
     });
 
+    unlistenTts = await listen<TtsState>("tts_state", (e) => {
+      ttsState = e.payload;
+      if (e.payload.kind === "error") {
+        show(`⚠ TTS: ${e.payload.message}`, 3000);
+      }
+    });
+    // Bootstrap: in case the overlay mounted while a playback was in flight.
+    try {
+      const s = await api.ttsStateGet();
+      ttsState = s;
+    } catch (err) {
+      console.warn("[overlay] ttsStateGet failed", err);
+    }
+
     unlisten = await listen<Ev>("pipeline", (e) => {
       console.log("[overlay] pipeline event", e.payload);
       const p = e.payload;
@@ -320,6 +336,7 @@
     if (unlistenSelection) unlistenSelection();
     if (unlistenContextCaptured) unlistenContextCaptured();
     if (unlistenContextCleared) unlistenContextCleared();
+    if (unlistenTts) unlistenTts();
     clearCollapseTimer();
     clearIdleTimer();
     if (resizeObserver) resizeObserver.disconnect();
@@ -388,6 +405,29 @@
       }, timeout);
     }
   });
+
+  async function ttsClicked(e: MouseEvent) {
+    e.stopPropagation();
+    try {
+      await api.ttsPlayOrToggle();
+    } catch (err) {
+      console.warn("[overlay] ttsPlayOrToggle failed", err);
+    }
+  }
+
+  const ttsIcon = $derived(
+    ttsState.kind === "playing" ? "⏸"
+      : ttsState.kind === "paused" ? "▶"
+      : ttsState.kind === "synthing" ? "⏳"
+      : "🔊"
+  );
+
+  const ttsTitle = $derived(
+    ttsState.kind === "playing" ? "Pausieren"
+      : ttsState.kind === "paused" ? "Weiter"
+      : ttsState.kind === "synthing" ? "Lade…"
+      : "Vorlesen"
+  );
 
   const activeName = $derived(
     presets.find((p) => p.id === activeId)?.name ?? "—"
@@ -482,30 +522,44 @@
     </div>
   </div>
   {#if contextPreview}
-    <button
-      type="button"
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
       class="context-strip"
       class:expanded={stripExpanded}
       class:warn={activePresetIsLive}
       bind:this={stripEl}
-      aria-label={activePresetIsLive
-        ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
-        : "Klick zum Verwerfen"}
-      title={activePresetIsLive
-        ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
-        : "Klick zum Verwerfen"}
       onmouseenter={() => { stripExpanded = true; clearCollapseTimer(); }}
       onmouseleave={() => expandStripWithTimer()}
-      onclick={clearContextClicked}
     >
-      <span class="strip-icon">📎</span>
-      {#if activePresetIsLive}
-        <span class="strip-warn">⚠️</span>
-      {/if}
-      {#if stripExpanded}
-        <span class="strip-text">{contextPreview.preview_60}</span>
-      {/if}
-    </button>
+      <button
+        type="button"
+        class="strip-tts"
+        title={ttsTitle}
+        aria-label={ttsTitle}
+        onclick={ttsClicked}
+      >
+        <span class="strip-icon-tts">{ttsIcon}</span>
+      </button>
+      <button
+        type="button"
+        class="strip-clear"
+        aria-label={activePresetIsLive
+          ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
+          : "Klick zum Verwerfen"}
+        title={activePresetIsLive
+          ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
+          : "Klick zum Verwerfen"}
+        onclick={clearContextClicked}
+      >
+        <span class="strip-icon">📎</span>
+        {#if activePresetIsLive}
+          <span class="strip-warn">⚠️</span>
+        {/if}
+        {#if stripExpanded}
+          <span class="strip-text">{contextPreview.preview_60}</span>
+        {/if}
+      </button>
+    </div>
   {/if}
 {/if}
 
@@ -835,7 +889,6 @@
     font-family: var(--font-sans);
     font-size: 11px;
     line-height: 1;
-    cursor: pointer;
     white-space: nowrap;
     overflow: hidden;
     backdrop-filter: blur(20px) saturate(140%);
@@ -854,6 +907,31 @@
   .context-strip:hover {
     background: oklch(0.22 0.02 270 / 0.92);
     color: var(--fg-0);
+  }
+  .strip-tts {
+    background: transparent;
+    border: none;
+    padding: 0 6px 0 0;
+    margin-right: 6px;
+    border-right: 1px solid oklch(1 0 0 / 0.1);
+    color: var(--fg-1);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    transition: color 120ms var(--ease-out);
+  }
+  .strip-tts:hover { color: var(--fg-0); }
+  .strip-icon-tts { display: inline-block; }
+  .strip-clear {
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
   }
   .strip-icon { font-size: 13px; flex-shrink: 0; }
   .strip-warn { font-size: 12px; flex-shrink: 0; }
