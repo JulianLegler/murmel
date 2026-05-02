@@ -274,6 +274,75 @@ mod tests {
         assert_eq!(r.voice, "alloy");
     }
 
+    #[tokio::test]
+    async fn synth_auth_no_retry() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/audio/speech")
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        let tts = Tts::new(cfg(s.url()));
+        assert!(matches!(tts.synthesize("x").await, Err(TtsError::Auth)));
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn synth_5xx_retries_then_fails() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/audio/speech")
+            .with_status(503)
+            .expect(3)
+            .create_async()
+            .await;
+        let tts = Tts::new(cfg(s.url()));
+        assert!(matches!(tts.synthesize("x").await, Err(TtsError::Server(_))));
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn synth_429_one_retry_then_fails() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/audio/speech")
+            .with_status(429)
+            .expect(2)
+            .create_async()
+            .await;
+        let tts = Tts::new(cfg(s.url()));
+        assert!(matches!(tts.synthesize("x").await, Err(TtsError::RateLimited)));
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn missing_key_returns_missing_key() {
+        let mut empty_cfg = cfg("http://localhost:0".into());
+        empty_cfg.api_key = String::new();
+        let tts = Tts::new(empty_cfg);
+        assert!(matches!(tts.synthesize("x").await, Err(TtsError::MissingKey)));
+    }
+
+    #[tokio::test]
+    async fn body_includes_voice_and_model_and_input() {
+        let mut s = Server::new_async().await;
+        let m = s
+            .mock("POST", "/v1/audio/speech")
+            .match_body(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::Regex(r#""voice"\s*:\s*"alloy""#.into()),
+                mockito::Matcher::Regex(r#""model"\s*:\s*"gpt-4o-mini-tts""#.into()),
+                mockito::Matcher::Regex(r#""input"\s*:\s*"hello""#.into()),
+            ]))
+            .with_status(200)
+            .with_body(vec![0u8])
+            .create_async()
+            .await;
+        let tts = Tts::new(cfg(s.url()));
+        let _ = tts.synthesize("hello").await.unwrap();
+        m.assert_async().await;
+    }
+
     #[test]
     fn short_text_returns_one_chunk() {
         let out = split_into_tts_chunks("hello world", 4096);
