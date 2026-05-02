@@ -51,7 +51,9 @@ pub struct Player {
 // all mutable state is behind a Mutex — which it is (sink: Mutex<Option<Sink>>).
 // We promise by convention never to move the Player onto a thread while the
 // WASAPI callback is live without the Mutex guards in place.
+#[cfg(windows)]
 unsafe impl Send for Player {}
+#[cfg(windows)]
 unsafe impl Sync for Player {}
 
 impl Player {

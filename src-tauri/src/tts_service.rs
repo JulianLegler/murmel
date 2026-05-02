@@ -132,12 +132,12 @@ impl TtsService {
     }
 
     fn spawn_synth_task(self: Arc<Self>) {
+        self.cancel.store(false, Ordering::Release);
         let text = match self.context.peek_text() {
             Some(t) => t,
             None => return,
         };
         self.set_state(TtsServiceState::Synthing);
-        self.cancel.store(false, Ordering::Release);
 
         tokio::spawn(async move {
             let chunks = split_into_tts_chunks(&text, TTS_CHUNK_LIMIT);
