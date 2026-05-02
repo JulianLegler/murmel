@@ -554,6 +554,7 @@
       height 240ms var(--ease-out),
       padding 240ms var(--ease-out),
       gap 240ms var(--ease-out),
+      background 240ms var(--ease-out),
       box-shadow 200ms linear;
   }
 
@@ -605,6 +606,9 @@
     height: 24px;
     padding: 6px;
     gap: 0;
+    background: linear-gradient(180deg,
+      oklch(0.22 0.02 270 / 0.30),
+      oklch(0.18 0.02 270 / 0.35));
   }
   .pill.minimized .content {
     max-width: 0;
