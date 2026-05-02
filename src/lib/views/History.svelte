@@ -86,9 +86,11 @@
 
   type Stage = { key: string; label: string; ms: number; color: string };
 
+  // Recording usually dwarfs every other stage and would crush the bar
+  // segments to a sliver. We still surface its ms in the breakdown grid
+  // (see the Recording row below), just not in the visual timeline.
   function timelineStages(t: HistoryEntry["timings"]): Stage[] {
     const out: Stage[] = [];
-    if (t.recording_ms != null)  out.push({ key: "rec",  label: "Recording",  ms: t.recording_ms,  color: "var(--accent-cyan)" });
     if (t.preprocess_ms != null) out.push({ key: "prep", label: "Preprocess", ms: t.preprocess_ms, color: "oklch(0.55 0.05 270)" });
     if (t.stt_ms != null)        out.push({ key: "stt",  label: "STT",        ms: t.stt_ms,        color: "var(--accent-violet)" });
     if (t.refine_ms != null)     out.push({ key: "ref",  label: "Refine",     ms: t.refine_ms,     color: "oklch(0.72 0.16 200)" });
@@ -265,6 +267,13 @@
                   </div>
                 {/if}
                 <div class="perf-grid">
+                  {#if e.timings.recording_ms != null}
+                    <div class="perf-row">
+                      <span class="perf-dot ghost"></span>
+                      <span class="perf-label">Recording</span>
+                      <span class="perf-ms tabular">{formatMs(e.timings.recording_ms)}</span>
+                    </div>
+                  {/if}
                   {#each stages as s (s.key)}
                     <div class="perf-row">
                       <span class="perf-dot" style="background: {s.color};"></span>
