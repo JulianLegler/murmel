@@ -68,6 +68,8 @@ pub struct HistoryEntry {
     pub tts_model: Option<String>,
     #[serde(default)]
     pub tts_cost_usd: Option<f32>,
+    #[serde(default)]
+    pub app_rule_name: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -83,6 +85,7 @@ pub struct CostInfo {
     pub bytes_received: u64,
     pub context_used: bool,
     pub context_chars: u32,
+    pub app_rule_name: Option<String>,
 }
 
 /// SQLite-backed dictation history. Replaces an earlier rolling-200-entry
@@ -160,6 +163,7 @@ impl HistoryStore {
             tts_voice: None,
             tts_model: None,
             tts_cost_usd: None,
+            app_rule_name: cost.app_rule_name,
         };
         let conn = self.conn.lock().unwrap();
         if let Err(e) = insert_one(&conn, &entry) {
@@ -190,6 +194,7 @@ impl HistoryStore {
             tts_voice: Some(meta.voice),
             tts_model: Some(meta.model),
             tts_cost_usd: Some(meta.cost_usd),
+            app_rule_name: None,
         };
         let conn = self.conn.lock().unwrap();
         if let Err(e) = insert_one(&conn, &entry) {
@@ -246,7 +251,8 @@ impl HistoryStore {
                 tts_chars            INTEGER,
                 tts_voice            TEXT,
                 tts_model            TEXT,
-                tts_cost_usd         REAL
+                tts_cost_usd         REAL,
+                app_rule_name        TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_history_timestamp
                 ON history(timestamp DESC);
@@ -261,6 +267,7 @@ impl HistoryStore {
             "ALTER TABLE history ADD COLUMN tts_voice TEXT",
             "ALTER TABLE history ADD COLUMN tts_model TEXT",
             "ALTER TABLE history ADD COLUMN tts_cost_usd REAL",
+            "ALTER TABLE history ADD COLUMN app_rule_name TEXT",
         ] {
             match conn.execute(stmt, []) {
                 Ok(_) => {}
@@ -289,8 +296,8 @@ fn insert_one(conn: &Connection, e: &HistoryEntry) -> rusqlite::Result<()> {
             audio_seconds, stt_cost_usd, stt_model,
             refine_model, refine_input_tokens, refine_output_tokens, refine_cost_usd,
             bytes_sent, bytes_received, context_used, context_chars,
-            kind, tts_chars, tts_voice, tts_model, tts_cost_usd
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)"#,
+            kind, tts_chars, tts_voice, tts_model, tts_cost_usd, app_rule_name
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)"#,
         params![
             e.id,
             e.timestamp as i64,
@@ -313,6 +320,7 @@ fn insert_one(conn: &Connection, e: &HistoryEntry) -> rusqlite::Result<()> {
             e.tts_voice,
             e.tts_model,
             e.tts_cost_usd.map(|v| v as f64),
+            e.app_rule_name,
         ],
     )?;
     Ok(())
@@ -325,7 +333,7 @@ fn select_all(conn: &Connection) -> rusqlite::Result<Vec<HistoryEntry>> {
             audio_seconds, stt_cost_usd, stt_model,
             refine_model, refine_input_tokens, refine_output_tokens, refine_cost_usd,
             bytes_sent, bytes_received, context_used, context_chars,
-            kind, tts_chars, tts_voice, tts_model, tts_cost_usd
+            kind, tts_chars, tts_voice, tts_model, tts_cost_usd, app_rule_name
           FROM history
           ORDER BY timestamp DESC, id DESC"#,
     )?;
@@ -355,6 +363,7 @@ fn select_all(conn: &Connection) -> rusqlite::Result<Vec<HistoryEntry>> {
             tts_voice: r.get(18)?,
             tts_model: r.get(19)?,
             tts_cost_usd: r.get::<_, Option<f64>>(20)?.map(|v| v as f32),
+            app_rule_name: r.get(21)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()

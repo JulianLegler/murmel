@@ -91,6 +91,10 @@ struct ActiveRecording {
     /// already attached to the running realtime session.
     glossary: String,
     effective_language: Option<String>,
+    /// Name of the most-specific app rule that contributed to the resolution
+    /// (or `None` if neither a default nor a matching app rule applied).
+    /// Stored so `process()` can attach it to the history entry.
+    app_rule_name: Option<String>,
 }
 
 impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
@@ -240,8 +244,10 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         };
         let effective_language = resolved.language.or(global_lang);
         let glossary = resolved.glossary;
+        let app_rule_name = resolved.rule_name;
         tracing::info!(
             exe = ?foreground_exe,
+            rule = ?app_rule_name,
             language = ?effective_language,
             glossary_len = glossary.len(),
             "app rule resolved"
@@ -388,8 +394,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         bytes_received,
                     }),
                     level_shutdown: level_shutdown_tx,
-                    glossary,
-                    effective_language,
+                    glossary: glossary.clone(),
+                    effective_language: effective_language.clone(),
+                    app_rule_name: app_rule_name.clone(),
                 })
             }
             _ => {
@@ -402,8 +409,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     started: Instant::now(),
                     live: None,
                     level_shutdown: level_shutdown_tx,
-                    glossary,
-                    effective_language,
+                    glossary: glossary.clone(),
+                    effective_language: effective_language.clone(),
+                    app_rule_name: app_rule_name.clone(),
                 })
             }
         }
@@ -447,6 +455,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 bytes_received: live.bytes_received.load(Ordering::Acquire),
                 context_used: false,
                 context_chars: 0,
+                app_rule_name: active.app_rule_name.clone(),
             };
             self.history.append(typed.clone(), typed.clone(), None, cost);
             tracing::info!(text_len = typed.len(), "live: done");
@@ -461,9 +470,17 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let me = self.clone();
         let glossary = active.glossary;
         let effective_language = active.effective_language;
+        let app_rule_name = active.app_rule_name;
         tokio::task::spawn_local(async move {
-            me.process(samples, sample_rate, channels, glossary, effective_language)
-                .await;
+            me.process(
+                samples,
+                sample_rate,
+                channels,
+                glossary,
+                effective_language,
+                app_rule_name,
+            )
+            .await;
         });
         tracing::info!("process task spawned");
     }
@@ -484,6 +501,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         channels: u16,
         glossary: String,
         effective_language: Option<String>,
+        app_rule_name: Option<String>,
     ) {
         tracing::info!(samples = samples.len(), "process: starting");
         let captured = self.context_store.take();
@@ -648,6 +666,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             bytes_received: total_bytes_received,
             context_used: context_used_flag,
             context_chars,
+            app_rule_name: app_rule_name.clone(),
         };
         cost.stt_cost_usd =
             pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds, &raw);
@@ -844,6 +863,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             bytes_received: 0,
             context_used: context_used_flag,
             context_chars,
+            app_rule_name: None,
         };
         (self.on_event)(PipelineEvent::Refining {
             estimated_secs: estimate_refine_secs(raw.len()),

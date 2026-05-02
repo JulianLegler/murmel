@@ -105,7 +105,8 @@
           return (
             e.final_text.toLowerCase().includes(q) ||
             e.raw.toLowerCase().includes(q) ||
-            (e.preset_name?.toLowerCase().includes(q) ?? false)
+            (e.preset_name?.toLowerCase().includes(q) ?? false) ||
+            (e.app_rule_name?.toLowerCase().includes(q) ?? false)
           );
         })
   );
@@ -182,6 +183,9 @@
         <div class="row" onclick={() => toggle(e.id)}>
           {#if e.preset_name}
             <span class="badge accent">{e.preset_name}</span>
+          {/if}
+          {#if e.app_rule_name}
+            <span class="badge rule" title="App rule that biased the transcription">⊞ {e.app_rule_name}</span>
           {/if}
           <div class="preview" class:wrap={isOpen}>{preview(e)}</div>
           {#if e.audio_seconds > 0}
@@ -465,6 +469,11 @@
   .badge.accent {
     background: oklch(0.68 0.20 295 / 0.18);
     color: oklch(0.82 0.20 295);
+  }
+
+  .badge.rule {
+    background: oklch(0.78 0.16 80 / 0.18);
+    color: oklch(0.85 0.18 80);
   }
 
   /* Expanded details */

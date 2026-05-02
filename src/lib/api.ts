@@ -77,6 +77,7 @@ export type HistoryEntry = {
   tts_voice: string | null;
   tts_model: string | null;
   tts_cost_usd: number | null;
+  app_rule_name: string | null;
 };
 
 export type ContextPreview = {

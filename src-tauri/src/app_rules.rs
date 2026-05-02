@@ -43,6 +43,10 @@ pub enum AppRuleError {
 pub struct Resolved {
     pub glossary: String,
     pub language: Option<String>,
+    /// Name of the most-specific rule that contributed (app-specific match
+    /// preferred; falls back to the default rule's name; `None` if neither
+    /// applied).
+    pub rule_name: Option<String>,
 }
 
 impl AppRulesStore {
@@ -172,5 +176,9 @@ pub fn resolve(store: &AppRulesStore, exe: Option<&str>) -> Resolved {
         .and_then(|r| r.language.clone())
         .or_else(|| default.and_then(|r| r.language.clone()));
 
-    Resolved { glossary, language }
+    let rule_name = app
+        .map(|r| r.name.clone())
+        .or_else(|| default.map(|r| r.name.clone()));
+
+    Resolved { glossary, language, rule_name }
 }
