@@ -172,7 +172,7 @@
   .sidebar {
     width: 200px;
     flex-shrink: 0;
-    background: oklch(0.14 0.018 270);
+    background: oklch(0.14 0 0);
     border-right: 1px solid var(--line-1);
     padding: 16px 12px;
     display: flex;

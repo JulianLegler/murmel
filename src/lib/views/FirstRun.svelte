@@ -318,7 +318,7 @@
   }
   .btn.primary {
     background: var(--grad-primary);
-    color: oklch(0.16 0.02 270);
+    color: oklch(0.16 0 0);
     box-shadow:
       inset 0 1px 0 oklch(1 0 0 / 0.1),
       0 4px 14px oklch(0.68 0.20 295 / 0.35);

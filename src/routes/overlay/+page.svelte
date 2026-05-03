@@ -521,7 +521,7 @@
       </div>
     </div>
   </div>
-  {#if contextPreview}
+  {#if contextPreview && !minimized}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="context-strip"
@@ -594,16 +594,13 @@
     font-family: var(--font-sans);
     font-size: 13px;
     color: var(--fg-0);
-    background: linear-gradient(180deg,
-      oklch(0.22 0.02 270 / 0.92),
-      oklch(0.18 0.02 270 / 0.94));
+    background: oklch(0.20 0 0 / 0.93);
     backdrop-filter: blur(20px) saturate(140%);
     -webkit-backdrop-filter: blur(20px) saturate(140%);
     border: 1px solid oklch(1 0 0 / 0.08);
     box-shadow:
       0 10px 30px oklch(0 0 0 / 0.45),
-      inset 0 1px 0 oklch(1 0 0 / 0.05),
-      inset 0 -1px 0 oklch(0 0 0 / 0.4);
+      inset 0 1px 0 oklch(1 0 0 / 0.05);
     transition:
       height 240ms var(--ease-out),
       padding 240ms var(--ease-out),
@@ -660,9 +657,7 @@
     height: 24px;
     padding: 6px;
     gap: 0;
-    background: linear-gradient(180deg,
-      oklch(0.22 0.02 270 / 0.30),
-      oklch(0.18 0.02 270 / 0.35));
+    background: oklch(0.20 0 0 / 0.32);
   }
   .pill.minimized .content {
     max-width: 0;
@@ -825,7 +820,7 @@
     right: 0;
     min-width: 180px;
     padding: 6px;
-    background: oklch(0.18 0.02 270 / 0.96);
+    background: oklch(0.18 0 0 / 0.96);
     border: 1px solid oklch(1 0 0 / 0.08);
     border-radius: var(--r-md);
     backdrop-filter: blur(20px) saturate(140%);
@@ -883,7 +878,7 @@
     gap: 6px;
     padding: 3px 10px;
     border-radius: var(--r-pill);
-    background: oklch(0.18 0.02 270 / 0.85);
+    background: oklch(0.18 0 0 / 0.85);
     color: var(--fg-1);
     border: 1px solid oklch(1 0 0 / 0.06);
     font-family: var(--font-sans);
@@ -905,7 +900,7 @@
     border-color: oklch(0.82 0.16 80 / 0.55);
   }
   .context-strip:hover {
-    background: oklch(0.22 0.02 270 / 0.92);
+    background: oklch(0.22 0 0 / 0.92);
     color: var(--fg-0);
   }
   .strip-tts {

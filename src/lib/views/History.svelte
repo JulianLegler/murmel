@@ -602,7 +602,7 @@
   .details {
     padding: 14px 16px 16px;
     border-top: 1px solid var(--line-1);
-    background: oklch(0.14 0.02 270);
+    background: oklch(0.14 0 0);
     display: flex;
     flex-direction: column;
     gap: 14px;
