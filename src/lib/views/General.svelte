@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type Settings, type PasteMode, type TriggerMode } from "$lib/api";
+  import { api, type Settings, type PasteMode, type TriggerMode, type HotkeyBinding } from "$lib/api";
 
   let { settings = $bindable(), onchange }: { settings: Settings; onchange: () => void } = $props();
   let devices = $state<string[]>([]);
@@ -25,6 +25,22 @@
     settings.trigger_mode = t;
     onchange();
   }
+
+  const MODIFIERS = ["Ctrl", "Shift", "Alt", "Win"] as const;
+  type Modifier = (typeof MODIFIERS)[number];
+
+  function toggleModifier(target: HotkeyBinding, mod: Modifier) {
+    const i = target.modifiers.indexOf(mod);
+    if (i >= 0) {
+      target.modifiers = target.modifiers.filter((m) => m !== mod);
+    } else {
+      // Keep canonical order so the saved JSON is stable.
+      target.modifiers = MODIFIERS.filter(
+        (m) => m === mod || target.modifiers.includes(m),
+      );
+    }
+    onchange();
+  }
 </script>
 
 <p class="lede">Configure how Murmel behaves day to day.</p>
@@ -36,10 +52,18 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Hotkey</div>
-        <div class="row-hint">Global binding. Modifier is Ctrl.</div>
+        <div class="row-hint">Pick modifiers and a key. F-keys can stand alone; letters need at least one modifier.</div>
       </div>
-      <div class="row-control">
-        <span class="kbd">Ctrl</span>
+      <div class="row-control hotkey-control">
+        {#each MODIFIERS as mod}
+          <button
+            type="button"
+            class="kbd kbd-toggle"
+            class:active={settings.hotkey.modifiers.includes(mod)}
+            aria-pressed={settings.hotkey.modifiers.includes(mod)}
+            onclick={() => toggleModifier(settings.hotkey, mod)}
+          >{mod}</button>
+        {/each}
         <span class="plus">+</span>
         <input class="input narrow" bind:value={settings.hotkey.key} onchange={onchange} maxlength="10" />
       </div>
@@ -581,5 +605,35 @@
     border: 1px solid var(--line-2);
     border-radius: var(--r-sm);
     box-shadow: var(--inner-top), 0 1px 0 oklch(0 0 0 / 0.4);
+  }
+
+  /* Hotkey row — let chips wrap naturally next to the key input */
+  .hotkey-control {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    max-width: 280px;
+    gap: 4px;
+  }
+
+  /* Modifier chip in toggle form */
+  .kbd-toggle {
+    cursor: pointer;
+    color: var(--fg-3);
+    background: var(--bg-2);
+    transition: color 140ms var(--ease-out), background 140ms, border-color 140ms;
+  }
+  .kbd-toggle:hover {
+    color: var(--fg-1);
+    background: var(--bg-3);
+  }
+  .kbd-toggle.active {
+    color: var(--fg-0);
+    background: var(--bg-3);
+    border-color: var(--accent-violet);
+    box-shadow: var(--inner-top), 0 0 0 2px oklch(0.68 0.20 295 / 0.20);
+  }
+  .kbd-toggle:focus-visible {
+    outline: 2px solid var(--accent-violet);
+    outline-offset: 1px;
   }
 </style>
