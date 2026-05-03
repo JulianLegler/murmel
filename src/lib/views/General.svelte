@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type Settings, type PasteMode } from "$lib/api";
+  import { api, type Settings, type PasteMode, type TriggerMode } from "$lib/api";
 
   let { settings = $bindable(), onchange }: { settings: Settings; onchange: () => void } = $props();
   let devices = $state<string[]>([]);
@@ -20,6 +20,11 @@
     settings.paste_mode = m;
     onchange();
   }
+
+  function pickTrigger(t: TriggerMode) {
+    settings.trigger_mode = t;
+    onchange();
+  }
 </script>
 
 <p class="lede">Configure how Murmel behaves day to day.</p>
@@ -31,12 +36,36 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Hotkey</div>
-        <div class="row-hint">Push-to-talk binding. Modifier is Ctrl.</div>
+        <div class="row-hint">Global binding. Modifier is Ctrl.</div>
       </div>
       <div class="row-control">
         <span class="kbd">Ctrl</span>
         <span class="plus">+</span>
         <input class="input narrow" bind:value={settings.hotkey.key} onchange={onchange} maxlength="10" />
+      </div>
+    </div>
+    <div class="row">
+      <div class="row-meta">
+        <div class="row-label">Trigger</div>
+        <div class="row-hint">Toggle: tap to start, tap again to stop. Push-to-talk: hold to record, release to submit.</div>
+      </div>
+      <div class="row-control">
+        <div class="seg" role="radiogroup" aria-label="Trigger mode">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={settings.trigger_mode === "toggle"}
+            class:selected={settings.trigger_mode === "toggle"}
+            onclick={() => pickTrigger("toggle")}
+          >Toggle</button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={settings.trigger_mode === "push_to_talk"}
+            class:selected={settings.trigger_mode === "push_to_talk"}
+            onclick={() => pickTrigger("push_to_talk")}
+          >Push-to-talk</button>
+        </div>
       </div>
     </div>
     <div class="row">
@@ -477,7 +506,7 @@
     height: 16px;
     border-radius: 50%;
     background: var(--accent-violet);
-    color: oklch(0.16 0.02 270);
+    color: oklch(0.16 0 0);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -500,6 +529,40 @@
     font-size: 11.5px;
     color: var(--fg-2);
     line-height: 1.5;
+  }
+
+  /* Segmented control */
+  .seg {
+    display: inline-flex;
+    background: var(--bg-3);
+    border: 1px solid var(--line-2);
+    border-radius: var(--r-md);
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    appearance: none;
+    background: transparent;
+    border: none;
+    color: var(--fg-2);
+    font: inherit;
+    font-size: 12px;
+    padding: 5px 12px;
+    border-radius: calc(var(--r-md) - 3px);
+    cursor: pointer;
+    transition: background 160ms var(--ease-out), color 160ms;
+  }
+  .seg button:hover {
+    color: var(--fg-1);
+  }
+  .seg button.selected {
+    background: var(--bg-1);
+    color: var(--fg-0);
+    box-shadow: 0 1px 2px oklch(0 0 0 / 0.4);
+  }
+  .seg button:focus-visible {
+    outline: 2px solid var(--accent-violet);
+    outline-offset: 1px;
   }
 
   /* Kbd chip — matches tokens.css .kbd */

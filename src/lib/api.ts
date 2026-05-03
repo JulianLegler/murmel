@@ -20,6 +20,8 @@ export type HotkeyBinding = {
 
 export type PasteMode = "clipboard" | "streaming" | "live";
 
+export type TriggerMode = "toggle" | "push_to_talk";
+
 export type AppRule = {
   id: string;
   name: string;
@@ -47,6 +49,7 @@ export type Settings = {
   auto_start: boolean;
   verbose_logging: boolean;
   paste_mode: PasteMode;
+  trigger_mode: TriggerMode;
   context_capture_enabled: boolean;
   idle_minimize_timeout_ms: number;
   start_hidden: boolean;

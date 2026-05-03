@@ -8,7 +8,7 @@ use crate::{
     refine::{Refine, RefineError, StreamItem},
     secrets::{SecretStore, KEY_OPENAI},
     selection::{is_meaningful, SelectionProber},
-    settings::{PasteMode, Settings},
+    settings::{PasteMode, Settings, TriggerMode},
     stt::{Stt, SttError},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,58 +142,83 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             tokio::select! {
                 maybe_ev = hk_rx.recv() => {
                     let Some(ev) = maybe_ev else { break; };
-                    if !matches!(ev, HotkeyEvent::Pressed) { continue; }
-                    if last_toggle.elapsed() < DEBOUNCE { continue; }
-                    last_toggle = Instant::now();
+                    let mode = self.settings.lock().await.trigger_mode;
 
-                    if current.is_none() {
-                        let prober = self.selection_prober.clone();
-                        // Only the UIA probe gates the refactor trigger — it
-                        // reliably distinguishes "user highlighted text" from
-                        // "no selection". The clipboard fallback (Ctrl+C) is
-                        // unreliable here because apps like VS Code copy the
-                        // current line on Ctrl+C with no selection, which
-                        // would falsely trigger refinement.
-                        let uia_join = tokio::task::spawn_blocking(move || {
-                            prober.probe().filter(is_meaningful)
-                        }).await;
-                        let uia_sel = match uia_join {
-                            Ok(opt) => opt,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "selection probe panicked");
-                                None
-                            }
-                        };
-
-                        if let Some(sel) = uia_sel {
-                            let chars = sel.text.chars().count();
-                            tracing::info!(
-                                chars,
-                                rect = ?sel.rect,
-                                hwnd = sel.source_window,
-                                "UIA selection found — refactoring"
-                            );
-                            (self.on_event)(PipelineEvent::SelectionDetected { chars });
-                            let me = self.clone();
-                            let text = sel.text;
-                            tokio::task::spawn_local(async move {
-                                me.refine_selection(text).await;
-                            });
-                            continue;
-                        }
-                        tracing::info!("UIA found no selection — starting recording");
-
-                        let paste_mode = self.settings.lock().await.paste_mode;
-                        let device = self.settings.lock().await.audio_device.clone();
-                        match self.start_recording(paste_mode, device).await {
-                            Ok(rec) => current = Some(rec),
-                            Err(e) => {
-                                tracing::warn!(error = %e, "start recording failed");
-                                (self.on_event)(PipelineEvent::Error { message: e });
+                    // Decide intent: should this event try to start a new
+                    // recording, stop the current one, or be ignored?
+                    enum Intent { Start, Stop, Ignore }
+                    let intent = match (mode, ev) {
+                        (TriggerMode::Toggle, HotkeyEvent::Pressed) => {
+                            if last_toggle.elapsed() < DEBOUNCE {
+                                Intent::Ignore
+                            } else {
+                                last_toggle = Instant::now();
+                                if current.is_some() { Intent::Stop } else { Intent::Start }
                             }
                         }
-                    } else if let Some(active) = current.take() {
-                        self.clone().stop_recording(active).await;
+                        (TriggerMode::Toggle, HotkeyEvent::Released) => Intent::Ignore,
+                        (TriggerMode::PushToTalk, HotkeyEvent::Pressed) => {
+                            if current.is_some() { Intent::Ignore } else { Intent::Start }
+                        }
+                        (TriggerMode::PushToTalk, HotkeyEvent::Released) => {
+                            if current.is_some() { Intent::Stop } else { Intent::Ignore }
+                        }
+                    };
+
+                    match intent {
+                        Intent::Ignore => {}
+                        Intent::Stop => {
+                            if let Some(active) = current.take() {
+                                self.clone().stop_recording(active).await;
+                            }
+                        }
+                        Intent::Start => {
+                            let prober = self.selection_prober.clone();
+                            // Only the UIA probe gates the refactor trigger — it
+                            // reliably distinguishes "user highlighted text" from
+                            // "no selection". The clipboard fallback (Ctrl+C) is
+                            // unreliable here because apps like VS Code copy the
+                            // current line on Ctrl+C with no selection, which
+                            // would falsely trigger refinement.
+                            let uia_join = tokio::task::spawn_blocking(move || {
+                                prober.probe().filter(is_meaningful)
+                            }).await;
+                            let uia_sel = match uia_join {
+                                Ok(opt) => opt,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "selection probe panicked");
+                                    None
+                                }
+                            };
+
+                            if let Some(sel) = uia_sel {
+                                let chars = sel.text.chars().count();
+                                tracing::info!(
+                                    chars,
+                                    rect = ?sel.rect,
+                                    hwnd = sel.source_window,
+                                    "UIA selection found — refactoring"
+                                );
+                                (self.on_event)(PipelineEvent::SelectionDetected { chars });
+                                let me = self.clone();
+                                let text = sel.text;
+                                tokio::task::spawn_local(async move {
+                                    me.refine_selection(text).await;
+                                });
+                                continue;
+                            }
+                            tracing::info!("UIA found no selection — starting recording");
+
+                            let paste_mode = self.settings.lock().await.paste_mode;
+                            let device = self.settings.lock().await.audio_device.clone();
+                            match self.start_recording(paste_mode, device).await {
+                                Ok(rec) => current = Some(rec),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "start recording failed");
+                                    (self.on_event)(PipelineEvent::Error { message: e });
+                                }
+                            }
+                        }
                     }
                 }
                 _ = &mut timeout => {

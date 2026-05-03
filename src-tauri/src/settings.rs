@@ -21,6 +21,21 @@ impl Default for PasteMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    /// Press toggles recording on; second press toggles off (current behavior).
+    Toggle,
+    /// Press starts recording; release stops it.
+    PushToTalk,
+}
+
+impl Default for TriggerMode {
+    fn default() -> Self {
+        TriggerMode::Toggle
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HotkeyBinding {
     pub modifiers: Vec<String>,
@@ -72,6 +87,8 @@ pub struct Settings {
     pub verbose_logging: bool,
     #[serde(default)]
     pub paste_mode: PasteMode,
+    #[serde(default)]
+    pub trigger_mode: TriggerMode,
     #[serde(default = "default_context_capture_enabled")]
     pub context_capture_enabled: bool,
     #[serde(default = "default_idle_minimize_timeout_ms")]
@@ -111,6 +128,7 @@ impl Default for Settings {
             auto_start: false,
             verbose_logging: false,
             paste_mode: PasteMode::default(),
+            trigger_mode: TriggerMode::default(),
             context_capture_enabled: true,
             idle_minimize_timeout_ms: 3000,
             start_hidden: false,
