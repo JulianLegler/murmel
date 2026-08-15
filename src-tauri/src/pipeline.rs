@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 
 const MAX_RECORDING_SECS: u64 = 60 * 60; // 60 minutes
+
+/// Recordings shorter than this are treated as a slipped hotkey rather than
+/// speech and are dropped before any API call. Well under the length of even
+/// a clipped single syllable, so real utterances aren't at risk.
+const MIN_RECORDING_MS: u64 = 250;
 /// Target chunk length when splitting a long recording for Whisper upload.
 /// 16 kHz mono ⇒ 1.92 MB/min, so 10 min ≈ 19 MB — safely under 25 MB.
 const UPLOAD_CHUNK_SECS: u32 = 10 * 60;
@@ -570,6 +575,13 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         total_started_at: Instant,
     ) {
         tracing::info!(samples = samples.len(), "process: starting");
+        // Bail before `context_store.take()` so a slipped hotkey doesn't
+        // silently consume the captured context the user lined up.
+        if recording_ms < MIN_RECORDING_MS {
+            tracing::info!(recording_ms, "process: recording too short, discarding");
+            (self.on_event)(PipelineEvent::Cancelled);
+            return;
+        }
         let mut timings = crate::history::Timings {
             recording_ms: Some(recording_ms),
             ..Default::default()
@@ -719,6 +731,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let wav_bytes = total_bytes_sent;
         timings.stt_ms = Some(stt_start.elapsed().as_millis() as u64);
         if self.check_cancel() {
+            return;
+        }
+        // Nothing was actually said — a brushed hotkey, a cough, silence.
+        // Sending an empty string through refine costs a full round trip and
+        // then pastes nothing, so stop here instead.
+        if raw.trim().is_empty() {
+            tracing::info!("process: empty transcript, skipping refine and paste");
+            (self.on_event)(PipelineEvent::Cancelled);
             return;
         }
         let preset_opt: Option<Preset> = {

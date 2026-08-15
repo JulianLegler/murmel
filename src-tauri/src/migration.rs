@@ -7,6 +7,7 @@
 //! Both are idempotent: re-running on an already-migrated profile is a no-op.
 
 use crate::secrets::{KEY_OPENAI, KEY_OPENROUTER};
+use crate::settings::Settings;
 
 const OLD_DIR: &str = "whisper";
 const NEW_DIR: &str = "murmel";
@@ -36,6 +37,42 @@ pub fn migrate_data_dir() {
     if old_log.exists() && !new_log.exists() {
         let _ = std::fs::rename(old_log, new_log);
     }
+}
+
+/// Move a config that still carries the *old shipped defaults* onto the new
+/// ones: the newer STT/refine models and the less aggressive clean-up prompt.
+///
+/// Every check is an exact match against the previous default, so a value the
+/// user picked themselves is never touched. Returns `true` if anything changed
+/// (the caller persists it).
+pub fn migrate_stale_defaults(settings: &mut Settings) -> bool {
+    use crate::presets::{CLEANUP_PROMPT, LEGACY_CLEANUP_PROMPT};
+    use crate::settings::{
+        DEFAULT_REFINE_MODEL, DEFAULT_STT_MODEL, LEGACY_REFINE_MODELS, LEGACY_STT_MODEL,
+    };
+
+    let mut changed = false;
+    if settings.stt_model == LEGACY_STT_MODEL {
+        settings.stt_model = DEFAULT_STT_MODEL.to_string();
+        tracing::info!(model = DEFAULT_STT_MODEL, "migrated stale stt_model default");
+        changed = true;
+    }
+    if LEGACY_REFINE_MODELS.contains(&settings.refine_model.as_str()) {
+        settings.refine_model = DEFAULT_REFINE_MODEL.to_string();
+        tracing::info!(
+            model = DEFAULT_REFINE_MODEL,
+            "migrated stale refine_model default"
+        );
+        changed = true;
+    }
+    for p in settings.presets.presets.iter_mut() {
+        if p.system_prompt == LEGACY_CLEANUP_PROMPT {
+            p.system_prompt = CLEANUP_PROMPT.to_string();
+            tracing::info!(preset = %p.name, "migrated stale clean-up prompt");
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Copy any credentials stored under the legacy `"whisper"` keyring service to

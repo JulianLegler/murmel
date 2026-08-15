@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type Settings, type PasteMode, type TriggerMode, type HotkeyBinding } from "$lib/api";
+  import { api, type Settings, type PasteMode, type TriggerMode } from "$lib/api";
+  import HotkeyCapture from "$lib/HotkeyCapture.svelte";
 
   let { settings = $bindable(), onchange }: { settings: Settings; onchange: () => void } = $props();
   let devices = $state<string[]>([]);
@@ -26,20 +27,44 @@
     onchange();
   }
 
-  const MODIFIERS = ["Ctrl", "Shift", "Alt", "Win"] as const;
-  type Modifier = (typeof MODIFIERS)[number];
+  // Curated model lists. `value: null` renders the free-text box so any
+  // identifier the provider supports stays reachable.
+  type ModelChoice = { value: string | null; label: string; note: string };
 
-  function toggleModifier(target: HotkeyBinding, mod: Modifier) {
-    const i = target.modifiers.indexOf(mod);
-    if (i >= 0) {
-      target.modifiers = target.modifiers.filter((m) => m !== mod);
+  const STT_MODELS: ModelChoice[] = [
+    { value: "gpt-4o-mini-transcribe", label: "gpt-4o-mini-transcribe", note: "Recommended — fast, $0.003/min" },
+    { value: "gpt-4o-transcribe", label: "gpt-4o-transcribe", note: "Most accurate, $0.006/min" },
+    { value: "whisper-1", label: "whisper-1", note: "Older, $0.006/min" },
+    { value: null, label: "Custom…", note: "" },
+  ];
+
+  // Latency is what matters here, not benchmark quality — refine sits between
+  // releasing the hotkey and seeing text. Reasoning-capable models can decide
+  // to think first and add 10+ seconds, so the safe picks are the ones that
+  // can't.
+  const REFINE_MODELS: ModelChoice[] = [
+    { value: "openai/gpt-4.1-nano", label: "openai/gpt-4.1-nano", note: "Recommended — fastest, no reasoning" },
+    { value: "openai/gpt-4o-mini", label: "openai/gpt-4o-mini", note: "Fast, proven, 1.5× the price" },
+    { value: "google/gemini-2.5-flash-lite", label: "google/gemini-2.5-flash-lite", note: "Fast, but can think first" },
+    { value: "deepseek/deepseek-v4-flash", label: "deepseek/deepseek-v4-flash", note: "Cheapest, but often slow" },
+    { value: null, label: "Custom…", note: "" },
+  ];
+
+  // `null` = the "Custom…" entry, which reveals the text input.
+  let sttCustom = $state(!STT_MODELS.some((m) => m.value === settings.stt_model));
+  let refineCustom = $state(!REFINE_MODELS.some((m) => m.value === settings.refine_model));
+
+  function pickModel(kind: "stt" | "refine", e: Event) {
+    const v = (e.currentTarget as HTMLSelectElement).value;
+    const custom = v === "";
+    if (kind === "stt") {
+      sttCustom = custom;
+      if (!custom) settings.stt_model = v;
     } else {
-      // Keep canonical order so the saved JSON is stable.
-      target.modifiers = MODIFIERS.filter(
-        (m) => m === mod || target.modifiers.includes(m),
-      );
+      refineCustom = custom;
+      if (!custom) settings.refine_model = v;
     }
-    onchange();
+    if (!custom) onchange();
   }
 </script>
 
@@ -52,26 +77,22 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Hotkey</div>
-        <div class="row-hint">Pick modifiers and a key. F-keys can stand alone; letters need at least one modifier.</div>
+        <div class="row-hint">
+          Click <em>Record</em> and press the keys you want. Modifiers on their own work too —
+          hold <span class="kbd">Ctrl</span> <span class="kbd">Win</span> and let go.
+          Applies immediately, no restart needed.
+        </div>
       </div>
       <div class="row-control hotkey-control">
-        {#each MODIFIERS as mod}
-          <button
-            type="button"
-            class="kbd kbd-toggle"
-            class:active={settings.hotkey.modifiers.includes(mod)}
-            aria-pressed={settings.hotkey.modifiers.includes(mod)}
-            onclick={() => toggleModifier(settings.hotkey, mod)}
-          >{mod}</button>
-        {/each}
-        <span class="plus">+</span>
-        <input class="input narrow" bind:value={settings.hotkey.key} onchange={onchange} maxlength="10" />
+        <HotkeyCapture bind:binding={settings.hotkey} {onchange} status />
       </div>
     </div>
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Trigger</div>
-        <div class="row-hint">Toggle: tap to start, tap again to stop. Push-to-talk: hold to record, release to submit.</div>
+        <div class="row-hint">
+          Toggle: tap to start, tap again to stop. Push-to-talk: hold to record, release to submit.
+        </div>
       </div>
       <div class="row-control">
         <div class="seg" role="radiogroup" aria-label="Trigger mode">
@@ -166,14 +187,10 @@
     <div class="row last">
       <div class="row-meta">
         <div class="row-label">Hotkey</div>
-        <div class="row-hint">Vorlesen-Bindung. Modifier sind Ctrl + Shift. Neustart erforderlich.</div>
+        <div class="row-hint">Vorlesen-Bindung. Aufnehmen und Tasten drücken. Neustart erforderlich.</div>
       </div>
-      <div class="row-control">
-        <span class="kbd">Ctrl</span>
-        <span class="plus">+</span>
-        <span class="kbd">Shift</span>
-        <span class="plus">+</span>
-        <input class="input narrow" bind:value={settings.tts.hotkey.key} onchange={onchange} maxlength="10" />
+      <div class="row-control hotkey-control">
+        <HotkeyCapture bind:binding={settings.tts.hotkey} {onchange} />
       </div>
     </div>
   </div>
@@ -186,19 +203,44 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">STT model</div>
-        <div class="row-hint">e.g. <code>whisper-1</code>, <code>gpt-4o-mini-transcribe</code>.</div>
+        <div class="row-hint">Speech-to-text, always billed through OpenAI.</div>
       </div>
-      <div class="row-control">
-        <input class="input wide" bind:value={settings.stt_model} onchange={onchange} />
+      <div class="row-control model-control">
+        <select
+          class="select"
+          value={sttCustom ? "" : settings.stt_model}
+          onchange={(e) => pickModel("stt", e)}
+        >
+          {#each STT_MODELS as m}
+            <option value={m.value ?? ""}>{m.label}{m.note ? ` — ${m.note}` : ""}</option>
+          {/each}
+        </select>
+        {#if sttCustom}
+          <input class="input wide" bind:value={settings.stt_model} onchange={onchange} placeholder="model identifier" />
+        {/if}
       </div>
     </div>
     <div class="row last">
       <div class="row-meta">
         <div class="row-label">Refine model</div>
-        <div class="row-hint">OpenRouter or OpenAI chat-completions identifier.</div>
+        <div class="row-hint">
+          The LLM clean-up pass. Non-OpenAI models need an OpenRouter key —
+          without one, Murmel falls back to OpenAI's <code>gpt-4o-mini</code>.
+        </div>
       </div>
-      <div class="row-control">
-        <input class="input wide" bind:value={settings.refine_model} onchange={onchange} />
+      <div class="row-control model-control">
+        <select
+          class="select"
+          value={refineCustom ? "" : settings.refine_model}
+          onchange={(e) => pickModel("refine", e)}
+        >
+          {#each REFINE_MODELS as m}
+            <option value={m.value ?? ""}>{m.label}{m.note ? ` — ${m.note}` : ""}</option>
+          {/each}
+        </select>
+        {#if refineCustom}
+          <input class="input wide" bind:value={settings.refine_model} onchange={onchange} placeholder="provider/model" />
+        {/if}
       </div>
     </div>
   </div>
@@ -243,7 +285,10 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">Show overlay pill</div>
-        <div class="row-hint">The floating mic indicator at the bottom of your screen.</div>
+        <div class="row-hint">
+          The floating mic indicator at the bottom of your screen. Off: the pill
+          disappears and only a small level meter shows while you're dictating.
+        </div>
       </div>
       <div class="row-control">
         <label class="toggle">
@@ -406,17 +451,11 @@
     border-color: var(--accent-violet);
     box-shadow: 0 0 0 3px oklch(0.68 0.20 295 / 0.18);
   }
-  .input.narrow { width: 90px; }
   .input.wide { width: 260px; }
   .input.number { width: 110px; text-align: right; }
   .suffix {
     font-size: 11px;
     color: var(--fg-3);
-  }
-
-  .plus {
-    color: var(--fg-3);
-    font-size: 13px;
   }
 
   /* Selects — use a chevron via background image so they read like the rest */
@@ -615,25 +654,11 @@
     gap: 4px;
   }
 
-  /* Modifier chip in toggle form */
-  .kbd-toggle {
-    cursor: pointer;
-    color: var(--fg-3);
-    background: var(--bg-2);
-    transition: color 140ms var(--ease-out), background 140ms, border-color 140ms;
-  }
-  .kbd-toggle:hover {
-    color: var(--fg-1);
-    background: var(--bg-3);
-  }
-  .kbd-toggle.active {
-    color: var(--fg-0);
-    background: var(--bg-3);
-    border-color: var(--accent-violet);
-    box-shadow: var(--inner-top), 0 0 0 2px oklch(0.68 0.20 295 / 0.20);
-  }
-  .kbd-toggle:focus-visible {
-    outline: 2px solid var(--accent-violet);
-    outline-offset: 1px;
+  /* Model rows stack the picker over the custom-identifier box */
+  .model-control {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 280px;
   }
 </style>

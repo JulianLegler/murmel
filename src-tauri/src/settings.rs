@@ -3,6 +3,26 @@ use std::path::{Path, PathBuf};
 
 pub const CURRENT_VERSION: u32 = 1;
 
+/// Newer and cheaper than `whisper-1`, and noticeably better on German and on
+/// mixed German/English speech, which is what this app mostly sees.
+pub const DEFAULT_STT_MODEL: &str = "gpt-4o-mini-transcribe";
+/// Refine sits directly between the user releasing the hotkey and text
+/// appearing, so latency matters more than raw quality here.
+///
+/// `gpt-4.1-nano` supports no reasoning parameters at all, which is the point:
+/// hybrid reasoning models (DeepSeek V4, Gemini Flash) can decide to "think"
+/// before answering and turn a sub-second clean-up into 10+ seconds. Only used
+/// when an OpenRouter key is present; without one, `refine` falls back to
+/// OpenAI's `gpt-4o-mini` on its own.
+pub const DEFAULT_REFINE_MODEL: &str = "openai/gpt-4.1-nano";
+/// Shipped as defaults before the model refresh; the migration treats a config
+/// still carrying these as untouched and moves it forward.
+pub const LEGACY_STT_MODEL: &str = "whisper-1";
+/// Both the original default and the short-lived DeepSeek one, which was
+/// measured spending thousands of reasoning tokens on one-line clean-ups.
+pub const LEGACY_REFINE_MODELS: [&str; 2] =
+    ["openai/gpt-4o-mini", "deepseek/deepseek-v4-flash"];
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteMode {
@@ -119,8 +139,8 @@ impl Default for Settings {
             hotkey: HotkeyBinding::default(),
             audio_device: None,
             language: "auto".into(),
-            stt_model: "whisper-1".into(),
-            refine_model: "openai/gpt-4o-mini".into(),
+            stt_model: DEFAULT_STT_MODEL.into(),
+            refine_model: DEFAULT_REFINE_MODEL.into(),
             active_preset_id: active,
             overlay_enabled: true,
             start_beep: true,
@@ -164,15 +184,20 @@ impl Settings {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)?;
+        // Editors on Windows (and PowerShell's `Set-Content -Encoding utf8`)
+        // happily prepend a UTF-8 BOM. serde_json rejects it, and a rejected
+        // config silently reverts *every* setting to defaults — so strip it
+        // rather than lose the user's presets over one invisible byte.
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
         #[derive(Deserialize)]
         struct VersionTag {
             version: u32,
         }
-        let tag: VersionTag = serde_json::from_str(&raw)?;
+        let tag: VersionTag = serde_json::from_str(raw)?;
         if tag.version != CURRENT_VERSION {
             return Err(SettingsError::UnsupportedVersion(tag.version));
         }
-        Ok(serde_json::from_str(&raw)?)
+        Ok(serde_json::from_str(raw)?)
     }
 
     pub fn config_path() -> Result<PathBuf, SettingsError> {
@@ -210,6 +235,21 @@ mod tests {
         let s = Settings::load(&path).unwrap();
         assert_eq!(s.version, CURRENT_VERSION);
         assert_eq!(s.hotkey.key, "Space");
+    }
+
+    #[test]
+    fn load_tolerates_a_utf8_bom() {
+        // A BOM used to make the whole config unparseable, which silently
+        // reset the hotkey, presets and app rules to defaults.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut s = Settings::default();
+        s.language = "de".into();
+        s.save(&path).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{json}")).unwrap();
+        let loaded = Settings::load(&path).expect("BOM must not break loading");
+        assert_eq!(loaded.language, "de");
     }
 
     #[test]

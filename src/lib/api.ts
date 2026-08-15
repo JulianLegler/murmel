@@ -131,6 +131,8 @@ export const api = {
   clearHistory: () => invoke<void>("clear_history"),
   setOverlayExpanded: (expanded: boolean) =>
     invoke<void>("set_overlay_expanded", { expanded }),
+  setOverlayInteractive: (interactive: boolean) =>
+    invoke<void>("set_overlay_interactive", { interactive }),
   setOverlayWidth: (width: number) =>
     invoke<void>("set_overlay_width", { width }),
   clearContext: () => invoke<void>("clear_context"),

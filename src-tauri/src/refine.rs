@@ -37,6 +37,16 @@ struct ChatReq<'a> {
     model: &'a str,
     messages: Vec<Msg<'a>>,
     temperature: f32,
+    /// Hard ceiling on the reply. Clean-up output is roughly the size of its
+    /// input, so this only ever bites when a model goes off the rails — which
+    /// is exactly the runaway we want to cut short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    /// OpenRouter's unified switch for hybrid reasoning models. Sending it to
+    /// a plain OpenAI endpoint would be rejected as an unknown argument, so
+    /// it's only populated for OpenRouter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ReasoningOpt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,8 +54,29 @@ struct ChatReq<'a> {
 }
 
 #[derive(Serialize)]
+struct ReasoningOpt {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
 struct StreamOptions {
     include_usage: bool,
+}
+
+/// Ceiling for the refine reply, derived from the input length.
+///
+/// A transcript clean-up returns about as much text as it was given. Roughly
+/// 3 chars per token, tripled for headroom (plus a floor for one-liners) means
+/// legitimate output is never truncated, while a model that starts emitting
+/// thousands of tokens of "thinking" is stopped instead of billing for it.
+fn max_tokens_for(input_chars: usize) -> u32 {
+    let est = (input_chars / 3 + 1) as u32;
+    est.saturating_mul(3).clamp(256, 8192)
+}
+
+/// True when `base_url` is OpenRouter, which accepts the `reasoning` field.
+fn is_openrouter(base_url: &str) -> bool {
+    base_url.contains("openrouter.ai")
 }
 
 #[derive(Deserialize)]
@@ -208,6 +239,8 @@ impl Refine {
             model: model_str,
             messages,
             temperature: 0.2,
+            max_tokens: Some(max_tokens_for(raw_text.len())),
+            reasoning: is_openrouter(&base_url).then(|| ReasoningOpt { enabled: false }),
             stream: None,
             stream_options: None,
         };
@@ -295,6 +328,8 @@ impl Refine {
             model: &model,
             messages,
             temperature: 0.2,
+            max_tokens: Some(max_tokens_for(raw_text.len())),
+            reasoning: is_openrouter(&base_url).then(|| ReasoningOpt { enabled: false }),
             stream: Some(true),
             stream_options: Some(StreamOptions { include_usage: true }),
         };
@@ -395,6 +430,55 @@ mod tests {
             model_override: None,
             skip_refine: false,
         }
+    }
+
+    #[test]
+    fn max_tokens_leaves_room_for_real_output() {
+        // A 900-char transcript is ~300 tokens; the cap must sit well above
+        // that so a legitimate clean-up is never truncated.
+        assert!(max_tokens_for(900) >= 900);
+        // Short inputs still get a usable floor.
+        assert_eq!(max_tokens_for(1), 256);
+        // And a runaway can't bill forever.
+        assert_eq!(max_tokens_for(10_000_000), 8192);
+    }
+
+    #[test]
+    fn reasoning_field_is_openrouter_only() {
+        assert!(is_openrouter("https://openrouter.ai/api"));
+        assert!(!is_openrouter("https://api.openai.com"));
+    }
+
+    #[tokio::test]
+    async fn non_openrouter_gets_max_tokens_and_no_reasoning_field() {
+        // The OpenAI endpoint rejects unknown arguments, so `reasoning` must
+        // never appear on that path — while the token cap always does.
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("POST", "/v1/chat/completions")
+            .match_body(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::Regex(r#""max_tokens":\d+"#.into()),
+            ]))
+            .with_status(200)
+            .with_body(r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+            .create_async()
+            .await;
+        let r = Refine::new(RefineConfig {
+            base_url: server.url(),
+            api_key: "k".into(),
+            default_model: "m".into(),
+        });
+        let preset = Preset {
+            id: "1".into(),
+            name: "p".into(),
+            system_prompt: "Clean it.".into(),
+            model_override: None,
+            skip_refine: false,
+        };
+        let out = r.refine(&preset, "hello").await.unwrap();
+        assert_eq!(out.text, "ok");
+        m.assert_async().await;
+        assert!(!is_openrouter(&server.url()));
     }
 
     #[tokio::test]

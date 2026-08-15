@@ -1,6 +1,9 @@
 /// USD prices per 1M tokens (input, output) for known chat models.
 /// Both `openai/foo` (OpenRouter style) and `foo` (direct OpenAI) match.
 fn chat_rate_per_million(model: &str) -> Option<(f32, f32)> {
+    // OpenRouter ids carry a vendor prefix; match on the bare model name so
+    // `openai/gpt-4o-mini` and `gpt-4o-mini` share one row. DeepSeek keeps its
+    // prefix because the bare names would collide with nothing useful.
     let stripped = model.strip_prefix("openai/").unwrap_or(model);
     match stripped {
         "gpt-4o-mini" => Some((0.15, 0.60)),
@@ -8,6 +11,18 @@ fn chat_rate_per_million(model: &str) -> Option<(f32, f32)> {
         "gpt-4-turbo" => Some((10.0, 30.0)),
         "gpt-4" => Some((30.0, 60.0)),
         "gpt-3.5-turbo" => Some((0.50, 1.50)),
+        "gpt-4.1-nano" => Some((0.10, 0.40)),
+        "gpt-4.1" => Some((2.00, 8.00)),
+        "gpt-4.1-mini" => Some((0.40, 1.60)),
+        "gpt-5-nano" => Some((0.05, 0.40)),
+        "gpt-5-mini" => Some((0.25, 2.00)),
+        // OpenRouter-only ids, rates as published on openrouter.ai/models.
+        "deepseek/deepseek-v4-flash" => Some((0.07, 0.14)),
+        "deepseek/deepseek-v4-pro" => Some((1.17, 2.34)),
+        "deepseek/deepseek-v3.2" => Some((0.27, 0.40)),
+        "deepseek/deepseek-chat-v3.1" => Some((0.25, 0.95)),
+        "google/gemini-2.5-flash-lite" => Some((0.10, 0.40)),
+        "google/gemini-2.5-flash" => Some((0.30, 2.50)),
         _ => None,
     }
 }
