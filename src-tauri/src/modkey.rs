@@ -1,5 +1,6 @@
-//! Modifier-only global hotkeys (e.g. `Ctrl + Win`) via a Win32 low-level
-//! keyboard hook.
+//! Global hotkeys via a Win32 low-level keyboard hook, for the two cases
+//! `RegisterHotKey` cannot serve: modifier-only combos (e.g. `Ctrl + Win`)
+//! and shared combos that other apps must still receive (see below).
 //!
 //! `global_hotkey` — and the `RegisterHotKey` API underneath it — always
 //! require a non-modifier key, so a binding like "Ctrl + Win" simply cannot be
@@ -22,6 +23,16 @@
 //! completely invisible to Murmel. In push-to-talk mode the event has to fire
 //! on the way down (there'd be nothing to hold otherwise), so a poisoned combo
 //! is reported as an immediate `Released`.
+//!
+//! ## Shared combos
+//!
+//! `RegisterHotKey` is exclusive: Windows swallows the combo, so no other app
+//! sees it (a Discord keybind on the same keys stops working). A combo with a
+//! main key registered here via [`register_combo`] is only observed. It fires
+//! `Pressed` when the main key goes down while exactly the bound modifiers
+//! are held (modifiers first, the same rule `RegisterHotKey` applies) and
+//! `Released` as soon as the main key or any bound modifier goes up. The
+//! price is that the focused app receives the keys too.
 
 use crate::hotkey::HotkeyEvent;
 use tokio::sync::mpsc;
@@ -49,8 +60,60 @@ pub fn parse_mask(mods: &[String]) -> anyhow::Result<u8> {
     Ok(m)
 }
 
+/// Modifier mask for a combo with a main key. Unlike [`parse_mask`] an empty
+/// set is fine here: a function key can stand alone.
+fn parse_combo_mask(mods: &[String]) -> anyhow::Result<u8> {
+    if mods.is_empty() {
+        Ok(0)
+    } else {
+        parse_mask(mods)
+    }
+}
+
+/// Win32 virtual-key code for a settings-level key name. Covers the same
+/// names as `hotkey::parse_code`.
+fn vk_for_key(key: &str) -> anyhow::Result<u32> {
+    let canon = crate::hotkey::canonical_key(key);
+    Ok(match canon.as_str() {
+        "Space" => 0x20,
+        "Escape" => 0x1B,
+        "Tab" => 0x09,
+        "Enter" => 0x0D,
+        "Backspace" => 0x08,
+        "Delete" => 0x2E,
+        "Insert" => 0x2D,
+        "Home" => 0x24,
+        "End" => 0x23,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "ArrowLeft" => 0x25,
+        "ArrowUp" => 0x26,
+        "ArrowRight" => 0x27,
+        "ArrowDown" => 0x28,
+        s if s.len() >= 2 && s.starts_with('F') && s[1..].parse::<u32>().is_ok() => {
+            let n: u32 = s[1..].parse().unwrap_or(0);
+            if !(1..=12).contains(&n) {
+                anyhow::bail!("unknown key: {key}");
+            }
+            0x70 + (n - 1) // VK_F1..VK_F12
+        }
+        s if s.len() == 1 => {
+            let c = s.chars().next().unwrap().to_ascii_uppercase();
+            if c.is_ascii_digit() || c.is_ascii_uppercase() {
+                c as u32 // VK codes for 0-9 and A-Z equal their ASCII codes
+            } else {
+                anyhow::bail!("unknown key: {key}");
+            }
+        }
+        _ => anyhow::bail!("unknown key: {key}"),
+    })
+}
+
 struct Route {
     mask: u8,
+    /// Virtual-key code of the main key for a shared combo; `None` for a
+    /// modifier-only binding.
+    key: Option<u32>,
     toggle_on_release: bool,
     /// The combo is currently held and hasn't been poisoned.
     armed: bool,
@@ -138,6 +201,20 @@ impl Tracker {
 
         routes.retain(|r| !r.tx.is_closed());
         for r in routes.iter_mut() {
+            if let Some(key) = r.key {
+                // Shared combo with a main key. Key auto-repeat arrives as
+                // further key-down events and is ignored while armed.
+                if !r.armed {
+                    if vk == key && is_down && mask == r.mask {
+                        r.armed = true;
+                        let _ = r.tx.send(HotkeyEvent::Pressed);
+                    }
+                } else if (vk == key && !is_down) || mask != r.mask {
+                    r.armed = false;
+                    let _ = r.tx.send(HotkeyEvent::Released);
+                }
+                continue;
+            }
             // Exact match: a `Ctrl+Win` binding must not fire on
             // `Ctrl+Shift+Win`.
             let matched = mask == r.mask && !self.poisoned;
@@ -229,7 +306,7 @@ mod imp {
                 HINSTANCE(hinst.0),
                 0,
             ) {
-                Ok(_) => tracing::info!("modifier-only hotkey hook installed"),
+                Ok(_) => tracing::info!("low-level keyboard hook installed"),
                 Err(e) => {
                     tracing::error!(error = %e, "WH_KEYBOARD_LL install failed");
                     return;
@@ -255,6 +332,7 @@ mod imp {
         };
         guard.push(Route {
             mask,
+            key: None,
             toggle_on_release,
             armed: false,
             tx,
@@ -264,6 +342,29 @@ mod imp {
             toggle_on_release,
             "modifier-only hotkey registered"
         );
+        Ok(rx)
+    }
+
+    pub fn register_combo(
+        mods: &[String],
+        key: &str,
+    ) -> anyhow::Result<mpsc::UnboundedReceiver<HotkeyEvent>> {
+        let mask = parse_combo_mask(mods)?;
+        let vk = vk_for_key(key)?;
+        ensure_started();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut guard = match routes().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.push(Route {
+            mask,
+            key: Some(vk),
+            toggle_on_release: false,
+            armed: false,
+            tx,
+        });
+        tracing::info!(modifiers = ?mods, key, "shared hotkey registered");
         Ok(rx)
     }
 }
@@ -278,9 +379,16 @@ mod imp {
     ) -> anyhow::Result<mpsc::UnboundedReceiver<HotkeyEvent>> {
         anyhow::bail!("modifier-only hotkeys are Windows-only")
     }
+
+    pub fn register_combo(
+        _mods: &[String],
+        _key: &str,
+    ) -> anyhow::Result<mpsc::UnboundedReceiver<HotkeyEvent>> {
+        anyhow::bail!("shared hotkeys are Windows-only")
+    }
 }
 
-pub use imp::register;
+pub use imp::{register, register_combo};
 
 #[cfg(test)]
 mod tests {
@@ -296,6 +404,7 @@ mod tests {
         (
             Route {
                 mask,
+                key: None,
                 toggle_on_release,
                 armed: false,
                 tx,

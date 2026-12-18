@@ -121,6 +121,11 @@ pub struct Settings {
     /// Stream audio to the OpenAI Realtime API while recording, so the
     /// transcript is ready at release and can be previewed in the overlay.
     /// Off means the pure batch path.
+    /// When true, the dictation hotkey is only observed (low-level keyboard
+    /// hook) instead of captured with `RegisterHotKey`, so other apps bound
+    /// to the same combo still receive it.
+    #[serde(default)]
+    pub hotkey_shared: bool,
     #[serde(default = "default_live_transcription")]
     pub live_transcription: bool,
     /// Realtime transcription model used for the live session.
@@ -170,6 +175,7 @@ impl Default for Settings {
             idle_minimize_timeout_ms: 3000,
             start_hidden: false,
             tts: TtsSettings::default(),
+            hotkey_shared: false,
             live_transcription: default_live_transcription(),
             live_model: default_live_model(),
             presets,

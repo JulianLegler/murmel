@@ -61,6 +61,7 @@ export type Settings = {
   context_capture_enabled: boolean;
   idle_minimize_timeout_ms: number;
   start_hidden: boolean;
+  hotkey_shared: boolean;
   live_transcription: boolean;
   live_model: string;
   presets: PresetStore;

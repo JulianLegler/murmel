@@ -59,11 +59,18 @@ fn register_binding(
     dispatcher: &HotkeyDispatcher,
     binding: &HotkeyBinding,
     toggle_on_release: bool,
+    shared: bool,
 ) -> anyhow::Result<(Option<u32>, mpsc::UnboundedReceiver<crate::hotkey::HotkeyEvent>)> {
     if crate::hotkey::is_modifier_only(binding) {
         Ok((
             None,
             crate::modkey::register(&binding.modifiers, toggle_on_release)?,
+        ))
+    } else if shared {
+        // Observe only: other apps bound to the same combo keep receiving it.
+        Ok((
+            None,
+            crate::modkey::register_combo(&binding.modifiers, &binding.key)?,
         ))
     } else {
         let (id, rx) = dispatcher.register_with_id(binding)?;
@@ -93,7 +100,12 @@ fn emit_hotkey_status(app: &tauri::AppHandle, ok: bool, message: String) {
 
 /// Drops the previous binding and registers `binding` in its place. Must hop
 /// to the main thread: the dispatcher owns an HWND that belongs there.
-fn reapply_hotkey(app: &tauri::AppHandle, binding: HotkeyBinding, toggle_on_release: bool) {
+fn reapply_hotkey(
+    app: &tauri::AppHandle,
+    binding: HotkeyBinding,
+    toggle_on_release: bool,
+    shared: bool,
+) {
     let Some(dispatcher) = app.try_state::<Arc<std::sync::Mutex<DispatcherCell>>>() else {
         return;
     };
@@ -110,7 +122,7 @@ fn reapply_hotkey(app: &tauri::AppHandle, binding: HotkeyBinding, toggle_on_rele
                 tracing::warn!(error = %e, "unregistering previous hotkey failed");
             }
         }
-        match register_binding(&d.0, &binding, toggle_on_release) {
+        match register_binding(&d.0, &binding, toggle_on_release, shared) {
             Ok((id, rx)) => {
                 *ctl.current_id.lock().unwrap() = id;
                 // Dropping the old receiver on the forwarder side also
@@ -200,16 +212,18 @@ async fn save_settings(
         let mut guard = state.settings.lock().await;
         // Trigger mode matters too: a modifier-only binding fires on press or
         // on clean release depending on it.
-        let changed =
-            guard.hotkey != new.hotkey || guard.trigger_mode != new.trigger_mode;
+        let changed = guard.hotkey != new.hotkey
+            || guard.trigger_mode != new.trigger_mode
+            || guard.hotkey_shared != new.hotkey_shared;
         *guard = new;
-        changed.then(|| (guard.hotkey.clone(), guard.trigger_mode))
+        changed.then(|| (guard.hotkey.clone(), guard.trigger_mode, guard.hotkey_shared))
     };
-    if let Some((binding, mode)) = rebind {
+    if let Some((binding, mode, shared)) = rebind {
         reapply_hotkey(
             &app,
             binding,
             mode == crate::settings::TriggerMode::Toggle,
+            shared,
         );
     }
     let _ = app.emit("presets_changed", ());
@@ -850,6 +864,7 @@ pub fn run() {
 
     let initial_hotkey = settings.hotkey.clone();
     let initial_toggle_mode = settings.trigger_mode == crate::settings::TriggerMode::Toggle;
+    let initial_hotkey_shared = settings.hotkey_shared;
     let start_hidden = settings.start_hidden;
 
     let context_store: Arc<crate::context::ContextStore> =
@@ -1103,7 +1118,12 @@ pub fn run() {
 
             let dispatcher = HotkeyDispatcher::new().map_err(|e| e.to_string())?;
             let (initial_id, initial_rx) =
-                match register_binding(&dispatcher, &initial_hotkey, initial_toggle_mode) {
+                match register_binding(
+                    &dispatcher,
+                    &initial_hotkey,
+                    initial_toggle_mode,
+                    initial_hotkey_shared,
+                ) {
                     Ok((id, rx)) => {
                         tracing::info!(hotkey = ?initial_hotkey, "hotkey registered");
                         (id, Some(rx))
@@ -1203,7 +1223,7 @@ pub fn run() {
                 let d = dispatcher.lock().unwrap();
                 // TTS is a tap action, so a modifier-only binding should fire
                 // once on a clean release rather than on press *and* release.
-                match register_binding(&d.0, &tts_hk, true) {
+                match register_binding(&d.0, &tts_hk, true, false) {
                     Ok((_id, rx)) => Some(rx),
                     Err(e) => {
                         tracing::warn!(error = %e, "tts hotkey registration failed");

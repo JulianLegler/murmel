@@ -247,7 +247,7 @@ mod tests {
 /// Normalises a key name to the CamelCase spelling the match arms use, so
 /// case and stray whitespace can't turn a valid binding into a startup
 /// warning and a dead hotkey.
-fn canonical_key(key: &str) -> String {
+pub(crate) fn canonical_key(key: &str) -> String {
     let k = key.trim();
     let lower = k.to_ascii_lowercase();
     for name in [

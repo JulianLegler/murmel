@@ -124,6 +124,22 @@
     </div>
     <div class="row">
       <div class="row-meta">
+        <div class="row-label">Share hotkey with other apps</div>
+        <div class="row-hint">
+          Murmel only listens for the hotkey instead of capturing it, so other apps bound to
+          the same keys still react, for example a Discord mute keybind while you dictate.
+          The app you are typing in receives the keys too.
+        </div>
+      </div>
+      <div class="row-control">
+        <label class="toggle">
+          <input type="checkbox" bind:checked={settings.hotkey_shared} onchange={onchange} />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+    </div>
+    <div class="row">
+      <div class="row-meta">
         <div class="row-label">Trigger</div>
         <div class="row-hint">
           Toggle: tap to start, tap again to stop. Push-to-talk: hold to record, release to submit.
