@@ -20,6 +20,7 @@ mod selection;
 mod pipeline;
 mod pricing;
 mod realtime;
+mod update;
 
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::hotkey::HotkeyDispatcher;
@@ -737,6 +738,8 @@ pub fn run() {
         .manage(context_store.clone())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(crate::update::UpdateStore::default())
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
@@ -763,10 +766,14 @@ pub fn run() {
             app_rules_delete,
             app_rules_set_default,
             foreground_exe,
-            app_rules_test_match
+            app_rules_test_match,
+            update::update_pending,
+            update::update_check,
+            update::update_install
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            crate::update::check_on_startup(app_handle.clone());
 
             // Overlay window — transparent, always-on-top, no decorations
             let overlay = WebviewWindowBuilder::new(
