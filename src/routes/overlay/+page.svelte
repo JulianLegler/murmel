@@ -6,6 +6,7 @@
   type Ev =
     | { kind: "selection_detected"; chars: number }
     | { kind: "recording"; level: number }
+    | { kind: "preview"; text: string }
     | { kind: "transcribing"; estimated_secs: number }
     | { kind: "refining"; estimated_secs: number }
     | { kind: "done" }
@@ -18,6 +19,8 @@
   let level = $state(0);
   let visible = $state(true);
   let recording = $state(false);
+  // Tail of the running live transcript, shown in the bubble above the pill.
+  let previewText = $state("");
   let selectionChars = $state(0);
   let history = $state<number[]>(new Array(BAR_COUNT).fill(0));
   let phase = $state<"idle" | "transcribing" | "refining">("idle");
@@ -283,23 +286,32 @@
               ? `Recording (sel: ${selectionChars})…`
               : "Recording…");
             recording = true;
+            previewText = "";
             resetHistory();
           }
           level = p.level;
           pushLevel(p.level);
           break;
+        case "preview":
+          // Each event carries the full current tail, so dropping one that
+          // arrives outside a recording (late delta after release) is safe.
+          if (recording) previewText = p.text;
+          break;
         case "transcribing":
           recording = false;
+          previewText = "";
           resetHistory();
           startProgress("transcribing", p.estimated_secs);
           show("Transcribing…");
           break;
         case "refining":
+          previewText = "";
           startProgress("refining", p.estimated_secs);
           show("Refining…");
           break;
         case "done":
           recording = false;
+          previewText = "";
           selectionChars = 0;
           resetHistory();
           stopProgress();
@@ -307,6 +319,7 @@
           break;
         case "cancelled":
           recording = false;
+          previewText = "";
           selectionChars = 0;
           resetHistory();
           stopProgress();
@@ -319,6 +332,7 @@
           break;
         case "error":
           recording = false;
+          previewText = "";
           selectionChars = 0;
           resetHistory();
           stopProgress();
@@ -433,8 +447,6 @@
     presets.find((p) => p.id === activeId)?.name ?? "—"
   );
 
-  const activePresetIsLive = $derived(settingsRef?.paste_mode === "live");
-
   // Single source of truth for the pill's visual phase, fed to data-phase for
   // CSS to colour the dot, ring shadow, and progress bar accent.
   const dataPhase = $derived(
@@ -526,7 +538,6 @@
     <div
       class="context-strip"
       class:expanded={stripExpanded}
-      class:warn={activePresetIsLive}
       bind:this={stripEl}
       onmouseenter={() => { stripExpanded = true; clearCollapseTimer(); }}
       onmouseleave={() => expandStripWithTimer()}
@@ -543,22 +554,24 @@
       <button
         type="button"
         class="strip-clear"
-        aria-label={activePresetIsLive
-          ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
-          : "Klick zum Verwerfen"}
-        title={activePresetIsLive
-          ? "Wird im Live-Modus nicht genutzt — Klick zum Verwerfen"
-          : "Klick zum Verwerfen"}
+        aria-label="Klick zum Verwerfen"
+        title="Klick zum Verwerfen"
         onclick={clearContextClicked}
       >
         <span class="strip-icon">📎</span>
-        {#if activePresetIsLive}
-          <span class="strip-warn">⚠️</span>
-        {/if}
         {#if stripExpanded}
           <span class="strip-text">{contextPreview.preview_60}</span>
         {/if}
       </button>
+    </div>
+  {/if}
+  {#if recording && previewText && !minimized && !menuOpen}
+    <div class="preview-wrap" class:above-strip={contextPreview !== null} aria-hidden="true">
+      <div class="preview-bubble">
+        <div class="preview-clip">
+          <span class="preview-text">{previewText}</span>
+        </div>
+      </div>
     </div>
   {/if}
 {/if}
@@ -896,9 +909,6 @@
     max-width: 320px;
     padding: 3px 12px;
   }
-  .context-strip.warn {
-    border-color: oklch(0.82 0.16 80 / 0.55);
-  }
   .context-strip:hover {
     background: oklch(0.22 0 0 / 0.92);
     color: var(--fg-0);
@@ -929,9 +939,60 @@
     cursor: pointer;
   }
   .strip-icon { font-size: 13px; flex-shrink: 0; }
-  .strip-warn { font-size: 12px; flex-shrink: 0; }
   .strip-text {
     text-overflow: ellipsis;
     overflow: hidden;
+  }
+
+  /* Live preview bubble: tail of the running transcript above the pill.
+     The wrapper spans the window minus the 40 px side slack (PILL_PADDING),
+     which is the pill's width because the host window follows the pill. So
+     the bubble can never be wider than the window and needs no resize. */
+  .preview-wrap {
+    position: fixed;
+    /* Same slot as the context strip: 40 px pill at bottom:40 + 6 gap. */
+    bottom: 86px;
+    left: 40px;
+    right: 40px;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+  }
+  /* A context captured mid-recording keeps its strip; sit above it. */
+  .preview-wrap.above-strip {
+    bottom: 116px;
+  }
+  .preview-bubble {
+    box-sizing: border-box;
+    max-width: 100%;
+    padding: 8px 14px;
+    border-radius: var(--r-lg);
+    background: oklch(0.20 0 0 / 0.93);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    border: 1px solid oklch(1 0 0 / 0.08);
+    box-shadow:
+      0 10px 30px oklch(0 0 0 / 0.45),
+      inset 0 1px 0 oklch(1 0 0 / 0.05);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 18px;
+    color: var(--fg-1);
+  }
+  .preview-clip {
+    /* Three lines. Content is bottom-anchored, so overflow is cut at the top
+       and new words push older ones up and out. */
+    max-height: 54px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    /* Stops are measured from the bottom: two lines fully visible, the third
+       (oldest) fades out. Shorter text sits entirely in the opaque part. */
+    -webkit-mask-image: linear-gradient(to top, black 36px, transparent 56px);
+    mask-image: linear-gradient(to top, black 36px, transparent 56px);
+  }
+  .preview-text {
+    overflow-wrap: anywhere;
   }
 </style>

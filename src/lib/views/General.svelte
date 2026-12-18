@@ -21,6 +21,9 @@
     onchange();
   }
 
+  // Live paste mode types the session's deltas, so it cannot run without it.
+  const liveForced = $derived(settings.paste_mode === "live");
+
   function pickTrigger(t: TriggerMode) {
     settings.trigger_mode = t;
     onchange();
@@ -232,6 +235,32 @@
           <div class="mode-desc">{m.desc}</div>
         </div>
       {/each}
+    </div>
+    <div class="row last live-row">
+      <div class="row-meta">
+        <div class="row-label">Live transcription</div>
+        <div class="row-hint">
+          {#if liveForced}
+            Live mode always uses live transcription.
+          {:else}
+            Transcribes while you speak, shows a live preview in the pill and pastes almost instantly on release. Turn off to use the classic upload-after-release path (cheaper).
+          {/if}
+        </div>
+      </div>
+      <div class="row-control">
+        <label class="toggle" class:disabled={liveForced}>
+          <input
+            type="checkbox"
+            checked={liveForced || settings.live_transcription}
+            disabled={liveForced}
+            onchange={(e) => {
+              settings.live_transcription = e.currentTarget.checked;
+              onchange();
+            }}
+          />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
     </div>
   </div>
 </section>
@@ -483,6 +512,21 @@
   .toggle input:checked + .track .thumb { left: 17px; }
   .toggle input:focus-visible + .track {
     box-shadow: 0 0 0 3px oklch(0.68 0.20 295 / 0.35);
+  }
+
+  .toggle.disabled,
+  .toggle.disabled input {
+    cursor: not-allowed;
+  }
+  .toggle.disabled .track {
+    opacity: 0.5;
+  }
+
+  /* Live transcription row below the paste-mode cards */
+  .live-row {
+    margin-top: 16px;
+    padding-bottom: 0;
+    border-top: 1px solid var(--line-1);
   }
 
   /* Block heading inside Output card */
