@@ -13,7 +13,8 @@ Murmel is a Windows-only push-to-talk dictation app: hold a global hotkey, speak
 | Task | Command |
 |---|---|
 | Run dev (frontend hot-reload + cargo build) | `npm run tauri dev` |
-| Build production .msi | `npm run tauri build` |
+| Build production .msi (local, unsigned) | `npm run tauri build -- --config src-tauri/tauri.unsigned.conf.json` |
+| Build production .msi (signed, with updater artifacts) | set `TAURI_SIGNING_PRIVATE_KEY_PATH` to the private key, then `npm run tauri build` |
 | Type-check the Svelte/TS frontend | `npm run check` |
 | Run all backend tests | `cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1` |
 | Run one backend test module | `cargo test --manifest-path src-tauri/Cargo.toml stt::tests` |
@@ -63,6 +64,12 @@ The pipeline is decomposed into focused single-responsibility modules wired toge
 - `session.update` with `session.type: "transcription"` configures the session. `gpt-live-transcribe` emits `conversation.item.input_audio_transcription.delta` while audio is appended and `.completed` after `input_audio_buffer.commit`. It takes `languages` (array), not `language`. A rejected `session.update` arrives as an `error` event, not as a failed connect.
 - The old Beta interface (`OpenAI-Beta: realtime=v1`, `transcription_session.update`) was shut down by OpenAI in May 2026.
 - Bytes sent (PCM to server) and bytes received (transcript deltas) are accumulated in `LiveShared` and surfaced into the history entry. On batch fallback, cost and bytes of both attempts are summed.
+
+### Releases and self-update
+- `update` wraps `tauri-plugin-updater`: `check_on_startup` runs once in the background (skipped in debug builds), remembers a found update in `UpdateStore` and emits `update_available`. Commands `update_pending`, `update_check`, `update_install`. The overlay shows an update chip in the pill until the first recording starts; General settings has an Updates card. Everything goes through Rust commands, so no updater capability is needed.
+- The feed URL and the signing public key are in `tauri.conf.json` under `plugins.updater`. The feed is the `latest.json` asset of the newest GitHub Release, so the repo's releases must be publicly readable.
+- Releasing: push a tag `vMAJOR.MINOR.PATCH`. The workflow writes that version into `tauri.conf.json` (the tag is the only source of the version; the checked-in `version` fields are placeholders), builds and signs the MSI, runs `scripts/make-update-feed.mjs` to write `latest.json`, and publishes all three files as a GitHub Release. MSI versions must be plain numeric, so no `-beta` tags.
+- The private signing key is the GitHub secret `TAURI_SIGNING_PRIVATE_KEY` (no password). Losing it means installed copies can never be updated again, because they only accept installers signed with it. `bundle.createUpdaterArtifacts` makes `tauri build` fail without the key; non-release builds therefore pass `--config src-tauri/tauri.unsigned.conf.json`.
 
 ## Testing conventions
 - Unit tests live in the same file under `#[cfg(test)] mod tests`.
