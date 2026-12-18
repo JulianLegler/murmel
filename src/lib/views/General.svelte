@@ -1,13 +1,45 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type Settings, type PasteMode, type TriggerMode, type HotkeyBinding } from "$lib/api";
+  import { getVersion } from "@tauri-apps/api/app";
+  import { api, type Settings, type PasteMode, type TriggerMode, type HotkeyBinding, type UpdateInfo } from "$lib/api";
 
   let { settings = $bindable(), onchange }: { settings: Settings; onchange: () => void } = $props();
   let devices = $state<string[]>([]);
 
+  let appVersion = $state("");
+  let updateInfo = $state<UpdateInfo | null>(null);
+  let updateStatus = $state<"idle" | "checking" | "uptodate" | "installing" | "error">("idle");
+  let updateError = $state("");
+
   onMount(async () => {
     devices = await api.listAudioDevices();
+    appVersion = await getVersion().catch(() => "");
+    updateInfo = await api.updatePending().catch(() => null);
   });
+
+  async function checkForUpdate() {
+    updateStatus = "checking";
+    updateError = "";
+    try {
+      updateInfo = await api.updateCheck();
+      updateStatus = updateInfo ? "idle" : "uptodate";
+    } catch (err) {
+      updateStatus = "error";
+      updateError = String(err);
+    }
+  }
+
+  async function installUpdate() {
+    updateStatus = "installing";
+    updateError = "";
+    try {
+      // On success the app restarts, so this only returns on failure.
+      await api.updateInstall();
+    } catch (err) {
+      updateStatus = "error";
+      updateError = String(err);
+    }
+  }
 
   type ModeCard = { id: PasteMode; name: string; sub: string; desc: string; icon: string };
   const modes: ModeCard[] = [
@@ -349,7 +381,75 @@
   </div>
 </section>
 
+<!-- Updates -->
+<section class="card">
+  <header class="card-head">Updates</header>
+  <div class="card-body">
+    <div class="row last">
+      <div class="row-meta">
+        <div class="row-label">
+          Murmel {appVersion}
+        </div>
+        <div class="row-hint">
+          {#if updateStatus === "installing"}
+            Downloading and installing. Murmel restarts when it is done.
+          {:else if updateStatus === "error"}
+            Update failed: {updateError}
+          {:else if updateInfo}
+            Version {updateInfo.version} is available.
+          {:else if updateStatus === "checking"}
+            Checking for updates.
+          {:else if updateStatus === "uptodate"}
+            You are on the latest version.
+          {:else}
+            Murmel checks for updates every time it starts.
+          {/if}
+        </div>
+      </div>
+      <div class="row-control">
+        {#if updateInfo}
+          <button class="update-action primary" disabled={updateStatus === "installing"} onclick={installUpdate}>
+            {updateStatus === "installing" ? "Installing" : `Install ${updateInfo.version}`}
+          </button>
+        {:else}
+          <button class="update-action" disabled={updateStatus === "checking"} onclick={checkForUpdate}>
+            Check now
+          </button>
+        {/if}
+      </div>
+    </div>
+  </div>
+</section>
+
 <style>
+  .update-action {
+    display: inline-flex;
+    align-items: center;
+    padding: 8px 14px;
+    border-radius: var(--r-md);
+    border: 1px solid oklch(1 0 0 / 0.1);
+    background: oklch(1 0 0 / 0.06);
+    color: var(--fg-0);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 160ms var(--ease-out);
+  }
+  .update-action:hover:not(:disabled) {
+    background: oklch(1 0 0 / 0.1);
+  }
+  .update-action.primary {
+    background: var(--grad-primary);
+    border-color: transparent;
+    color: oklch(0.16 0 0);
+    font-weight: 600;
+  }
+  .update-action:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
   .lede {
     margin: 0 0 20px;
     color: var(--fg-2);

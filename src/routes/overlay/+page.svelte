@@ -1,7 +1,7 @@
 <script lang="ts">
   import { listen } from "@tauri-apps/api/event";
   import { onMount, onDestroy } from "svelte";
-  import { api, type Preset, type Settings, type ContextPreview, type TtsState } from "$lib/api";
+  import { api, type Preset, type Settings, type ContextPreview, type TtsState, type UpdateInfo } from "$lib/api";
 
   type Ev =
     | { kind: "selection_detected"; chars: number }
@@ -43,6 +43,31 @@
   let stripEl = $state<HTMLDivElement | null>(null);
   let ttsState = $state<TtsState>({ kind: "idle" });
   let unlistenTts: (() => void) | null = null;
+  let unlistenUpdate: (() => void) | null = null;
+  // Update hint: shown in the pill from the moment an update is found until
+  // the first recording starts, so it never gets in the way of dictating.
+  let updateInfo = $state<UpdateInfo | null>(null);
+  let updateHint = $state(false);
+  let updating = $state(false);
+
+  function offerUpdate(info: UpdateInfo) {
+    updateInfo = info;
+    updateHint = true;
+    minimized = false;
+  }
+
+  async function installUpdate(e: MouseEvent) {
+    e.stopPropagation();
+    if (updating) return;
+    updating = true;
+    try {
+      // On success the app restarts, so this only returns on failure.
+      await api.updateInstall();
+    } catch (err) {
+      updating = false;
+      show(`⚠ Update: ${err}`, 4000);
+    }
+  }
   let contextPreview = $state<ContextPreview | null>(null);
   let stripExpanded = $state(false);
   let collapseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -257,6 +282,17 @@
       if (!menuOpen) api.setOverlayExpanded(false).catch(() => {});
     });
 
+    unlistenUpdate = await listen<UpdateInfo>("update_available", (e) => {
+      offerUpdate(e.payload);
+    });
+    // The startup check may have finished before this listener existed.
+    try {
+      const pending = await api.updatePending();
+      if (pending) offerUpdate(pending);
+    } catch (err) {
+      console.warn("[overlay] updatePending failed", err);
+    }
+
     unlistenTts = await listen<TtsState>("tts_state", (e) => {
       ttsState = e.payload;
       if (e.payload.kind === "error") {
@@ -286,6 +322,7 @@
               ? `Recording (sel: ${selectionChars})…`
               : "Recording…");
             recording = true;
+            if (!updating) updateHint = false;
             previewText = "";
             resetHistory();
           }
@@ -351,6 +388,7 @@
     if (unlistenContextCaptured) unlistenContextCaptured();
     if (unlistenContextCleared) unlistenContextCleared();
     if (unlistenTts) unlistenTts();
+    if (unlistenUpdate) unlistenUpdate();
     clearCollapseTimer();
     clearIdleTimer();
     if (resizeObserver) resizeObserver.disconnect();
@@ -410,6 +448,7 @@
       phase === "idle" &&
       !menuOpen &&
       !recording &&
+      !updateHint &&
       !pillHovered;
     clearIdleTimer();
     if (idle) {
@@ -492,6 +531,19 @@
         <div class="progress" class:refine={phase === "refining"}>
           <div class="progress-fill" style="width: {progress * 100}%"></div>
         </div>
+      {/if}
+      {#if updateHint && updateInfo && !recording}
+        <button
+          class="chip update-btn"
+          title={updating
+            ? "Update wird installiert"
+            : `Murmel ${updateInfo.version} ist verfügbar. Klick zum Installieren und Neustarten.`}
+          disabled={updating}
+          onclick={installUpdate}
+        >
+          <span class="update-dot"></span>
+          <span>{updating ? "Updating…" : `Update ${updateInfo.version}`}</span>
+        </button>
       {/if}
       {#if selectionChars > 0 && !recording}
         <span class="hint">Press shortcut to refactor</span>
@@ -800,6 +852,26 @@
     color: var(--fg-0);
   }
   .chip svg { opacity: 0.6; }
+
+  .update-btn {
+    background: oklch(0.78 0.16 155 / 0.14);
+    border-color: oklch(0.78 0.16 155 / 0.35);
+    color: oklch(0.90 0.10 155);
+  }
+  .update-btn:hover {
+    background: oklch(0.78 0.16 155 / 0.24);
+  }
+  .update-btn:disabled {
+    cursor: default;
+    opacity: 0.8;
+  }
+  .update-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: oklch(0.78 0.16 155);
+    flex-shrink: 0;
+  }
 
   .preset-dot {
     width: 6px;

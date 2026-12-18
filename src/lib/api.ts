@@ -1,5 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export type UpdateInfo = {
+  /** Version offered by the update feed. */
+  version: string;
+  /** Version of the running app. */
+  current_version: string;
+  notes: string | null;
+};
+
 export type Preset = {
   id: string;
   name: string;
@@ -117,6 +125,11 @@ export type TtsState =
   | { kind: "error"; message: string };
 
 export const api = {
+  /** Update found by the last check (startup or manual), if any. */
+  updatePending: () => invoke<UpdateInfo | null>("update_pending"),
+  updateCheck: () => invoke<UpdateInfo | null>("update_check"),
+  /** Downloads and installs the update; the app restarts on success. */
+  updateInstall: () => invoke<void>("update_install"),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (s: Settings) => invoke<void>("save_settings", { new: s }),
   getApiKey: (name: string) => invoke<string | null>("get_api_key", { name }),
