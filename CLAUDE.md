@@ -14,7 +14,7 @@ Murmel is a Windows-only push-to-talk dictation app: hold a global hotkey, speak
 |---|---|
 | Run dev (frontend hot-reload + cargo build) | `npm run tauri dev` |
 | Build production .msi (local, unsigned) | `npm run tauri build -- --config src-tauri/tauri.unsigned.conf.json` |
-| Build production .msi (signed, with updater artifacts) | set `TAURI_SIGNING_PRIVATE_KEY_PATH` to the private key, then `npm run tauri build` |
+| Build production .msi (signed, with updater artifacts) | set `TAURI_SIGNING_PRIVATE_KEY` to the key file's content (a path is not accepted) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` to empty, then `npm run tauri build` |
 | Type-check the Svelte/TS frontend | `npm run check` |
 | Run all backend tests | `cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1` |
 | Run one backend test module | `cargo test --manifest-path src-tauri/Cargo.toml stt::tests` |
