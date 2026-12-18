@@ -1,10 +1,15 @@
-//! OpenAI Realtime API client for live audio transcription.
+//! OpenAI Realtime API (GA interface) client for live audio transcription.
 //!
-//! Opens a WebSocket to `wss://api.openai.com/v1/realtime?intent=transcription`,
-//! streams PCM16 mono audio chunks at 24 kHz, and yields transcript deltas back
-//! to the caller as they arrive.
+//! Opens a WebSocket to `wss://api.openai.com/v1/realtime?intent=transcription`
+//! (no `model` query param, no `OpenAI-Beta` header), configures a
+//! transcription session via `session.update`, streams PCM16 mono audio chunks
+//! at 24 kHz, and yields transcript deltas back to the caller as they arrive.
 //!
-//! https://platform.openai.com/docs/api-reference/realtime
+//! Turn detection is disabled (`turn_detection: null`): `gpt-live-transcribe`
+//! has no server VAD. It emits deltas while audio is appended, and the client
+//! commits the buffer once at the end to get the final `completed` transcript.
+//!
+//! https://developers.openai.com/api/docs/guides/realtime-transcription
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -61,7 +66,6 @@ impl RealtimeSession {
             "Authorization",
             format!("Bearer {api_key}").parse().unwrap(),
         );
-        headers.insert("OpenAI-Beta", "realtime=v1".parse().unwrap());
 
         let (ws, resp) = tokio_tungstenite::connect_async(request)
             .await
@@ -76,25 +80,30 @@ impl RealtimeSession {
         tracing::info!(status = %resp.status(), "realtime: websocket connected");
         let (mut write, mut read) = ws.split();
 
-        // session.update with our preferred config: pcm16 mono 24 kHz, server VAD
-        // so the server emits deltas live while the user is still speaking.
+        // session.update for a GA transcription session: pcm16 mono 24 kHz, no
+        // turn detection (the client commits once at the end). The live model
+        // takes `languages` (array), not the singular `language`.
         let mut transcription = serde_json::json!({ "model": model });
-        if let Some(lang) = language.as_deref().filter(|s| !s.is_empty() && *s != "auto") {
-            transcription["language"] = serde_json::Value::String(lang.to_string());
+        if let Some(lang) = language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "auto")
+        {
+            transcription["languages"] = serde_json::json!([lang]);
         }
         if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             transcription["prompt"] = serde_json::Value::String(p.to_string());
         }
         let config = serde_json::json!({
-            "type": "transcription_session.update",
+            "type": "session.update",
             "session": {
-                "input_audio_format": "pcm16",
-                "input_audio_transcription": transcription,
-                "turn_detection": {
-                    "type": "server_vad",
-                    "threshold": 0.5,
-                    "prefix_padding_ms": 300,
-                    "silence_duration_ms": 500
+                "type": "transcription",
+                "audio": {
+                    "input": {
+                        "format": { "type": "audio/pcm", "rate": 24000 },
+                        "transcription": transcription,
+                        "turn_detection": null
+                    }
                 }
             }
         });
@@ -107,7 +116,9 @@ impl RealtimeSession {
         let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<AudioCommand>();
         let (event_tx, event_rx) = mpsc::unbounded_channel::<RealtimeEvent>();
 
-        // Reader: forward server events to the consumer.
+        // Reader: forward server events to the consumer. Whatever ends the
+        // loop (Close frame, stream end, read error), the consumer gets a final
+        // `Closed` so a waiter never hangs.
         let event_tx_for_reader = event_tx.clone();
         tokio::task::spawn_local(async move {
             while let Some(msg) = read.next().await {
@@ -121,7 +132,7 @@ impl RealtimeSession {
                                         json.get("delta").and_then(|v| v.as_str())
                                     {
                                         if !delta.is_empty() {
-                                            tracing::info!(len = delta.len(), "realtime: delta");
+                                            tracing::debug!(len = delta.len(), "realtime: delta");
                                             let _ = event_tx_for_reader
                                                 .send(RealtimeEvent::Delta(delta.to_string()));
                                         }
@@ -137,33 +148,35 @@ impl RealtimeSession {
                                     let _ = event_tx_for_reader
                                         .send(RealtimeEvent::Completed(transcript));
                                 }
+                                "conversation.item.input_audio_transcription.failed" => {
+                                    let msg = server_error_message(&json);
+                                    tracing::warn!(err = %msg, "realtime transcription failed");
+                                    let _ = event_tx_for_reader.send(RealtimeEvent::Error(msg));
+                                }
                                 "error" => {
-                                    let msg = json
-                                        .get("error")
-                                        .and_then(|e| e.get("message"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("unknown error")
-                                        .to_string();
+                                    let msg = server_error_message(&json);
                                     tracing::warn!(err = %msg, "realtime server error");
                                     let _ = event_tx_for_reader.send(RealtimeEvent::Error(msg));
                                 }
                                 other => {
-                                    tracing::info!(kind = %other, "realtime: event");
+                                    tracing::debug!(kind = %other, "realtime: event");
                                 }
                             }
                         }
                     }
                     Ok(Message::Close(_)) => {
-                        let _ = event_tx_for_reader.send(RealtimeEvent::Closed);
+                        tracing::info!("realtime: server closed the connection");
                         break;
                     }
                     Ok(_) => {}
                     Err(e) => {
+                        tracing::warn!(error = %e, "realtime read failed");
                         let _ = event_tx_for_reader.send(RealtimeEvent::Error(e.to_string()));
                         break;
                     }
                 }
             }
+            let _ = event_tx_for_reader.send(RealtimeEvent::Closed);
         });
 
         // Writer: pump audio chunks + commit/close from the channel.
@@ -208,6 +221,19 @@ impl RealtimeSession {
     pub fn close(&self) {
         let _ = self.audio_tx.send(AudioCommand::Close);
     }
+}
+
+/// Extract the human-readable message from an `error` or
+/// `conversation.item.input_audio_transcription.failed` server event. Both
+/// carry an `error` object with a `message` field.
+fn server_error_message(event: &serde_json::Value) -> String {
+    let err = event.get("error");
+    err.and_then(|e| e.get("message"))
+        .and_then(|v| v.as_str())
+        .or_else(|| err.and_then(|e| e.as_str()))
+        .or_else(|| err.and_then(|e| e.get("code")).and_then(|v| v.as_str()))
+        .unwrap_or("unknown error")
+        .to_string()
 }
 
 /// Resample interleaved float samples to 24 kHz mono PCM16 little-endian
