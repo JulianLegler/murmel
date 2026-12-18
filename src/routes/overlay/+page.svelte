@@ -41,6 +41,7 @@
   let resizeObserver: ResizeObserver | null = null;
   let menuEl = $state<HTMLDivElement | null>(null);
   let stripEl = $state<HTMLDivElement | null>(null);
+  let previewEl = $state<HTMLDivElement | null>(null);
   let ttsState = $state<TtsState>({ kind: "idle" });
   let unlistenTts: (() => void) | null = null;
   let unlistenUpdate: (() => void) | null = null;
@@ -414,11 +415,15 @@
       const pillW = pillEl?.offsetWidth ?? 0;
       const menuW = menuEl?.offsetWidth ?? 0;
       const stripW = stripEl?.offsetWidth ?? 0;
-      reportWidth(Math.max(pillW, menuW, stripW));
+      // The pill is narrow while recording (compact form), so the preview
+      // bubble has its own width and the window has to make room for it.
+      const previewW = previewEl?.offsetWidth ?? 0;
+      reportWidth(Math.max(pillW, menuW, stripW, previewW));
     });
     resizeObserver.observe(pillEl);
     if (menuEl) resizeObserver.observe(menuEl);
     if (stripEl) resizeObserver.observe(stripEl);
+    if (previewEl) resizeObserver.observe(previewEl);
   });
 
   $effect(() => {
@@ -500,14 +505,42 @@
             : "idle"
   );
 
+  // `overlay_enabled` used to be written to config and read by nobody, so the
+  // toggle did nothing. Default to on if settings haven't loaded yet.
+  const pillEnabled = $derived(settingsRef?.overlay_enabled !== false);
+
+  /** A dictation is actually in flight (recording, transcribing or refining). */
+  const busy = $derived(recording || phase !== "idle");
+
+  /** With the pill switched off, only the bare level meter ever appears. */
+  const chromeless = $derived(!pillEnabled);
+
+  /** Nothing at all to draw: pill off and nothing happening. */
+  const showPill = $derived(pillEnabled || busy);
+
+  /**
+   * Narrow form — status text, mode chip, preset picker and divider drop out,
+   * leaving the dot and the level meter. Hovering restores the full pill, but
+   * only when the pill is switched on; with it off, hovering shouldn't
+   * resurrect the chrome the user just turned off.
+   */
+  const compact = $derived(chromeless || (recording && !pillHovered));
+
+  // Keep the cursor-passthrough thread in step: while nothing is drawn, the
+  // window must not claim an interactive region at the bottom of the screen.
+  $effect(() => {
+    api.setOverlayInteractive(showPill && !chromeless).catch(() => {});
+  });
 </script>
 
-{#if visible}
+{#if visible && showPill}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="pill"
     class:recording
     class:minimized
+    class:compact
+    class:chromeless
     data-phase={dataPhase}
     bind:this={pillEl}
     onmouseenter={() => { pillHovered = true; cancelMinimize(); }}
@@ -585,7 +618,7 @@
       </div>
     </div>
   </div>
-  {#if contextPreview && !minimized}
+  {#if contextPreview && !minimized && !chromeless}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="context-strip"
@@ -617,9 +650,9 @@
       </button>
     </div>
   {/if}
-  {#if recording && previewText && !minimized && !menuOpen}
+  {#if recording && previewText && !minimized && !menuOpen && !chromeless}
     <div class="preview-wrap" class:above-strip={contextPreview !== null} aria-hidden="true">
-      <div class="preview-bubble">
+      <div class="preview-bubble" bind:this={previewEl}>
         <div class="preview-clip">
           <span class="preview-text">{previewText}</span>
         </div>
@@ -734,6 +767,41 @@
   .pill.minimized .content > * {
     pointer-events: none;
   }
+  /* ------------------------------------------------------------
+     Compact — recording, cursor elsewhere. Everything that makes
+     the pill wide drops out; the level meter stays.
+     ------------------------------------------------------------ */
+  .pill.compact {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .pill.compact .status,
+  .pill.compact .hint,
+  .pill.compact .chip,
+  .pill.compact .divider,
+  .pill.compact .preset-wrap {
+    display: none;
+  }
+  .pill.compact .wave {
+    width: 54px;
+  }
+  .pill.compact .progress {
+    width: 54px;
+  }
+
+  /* Pill switched off in settings: no surface at all, just the meter
+     floating over whatever is underneath. */
+  .pill.chromeless {
+    background: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    /* Also clears the phase-tinted accent rings above — those are equal
+       specificity, so this rule has to stay below them in the file. */
+    box-shadow: none;
+    border: 0;
+    padding: 4px;
+  }
+
   @keyframes dot-tuck {
     0% { transform: scale(1); }
     50% { transform: scale(1.12); }
@@ -1017,9 +1085,9 @@
   }
 
   /* Live preview bubble: tail of the running transcript above the pill.
-     The wrapper spans the window minus the 40 px side slack (PILL_PADDING),
-     which is the pill's width because the host window follows the pill. So
-     the bubble can never be wider than the window and needs no resize. */
+     It has a fixed width of its own, because the pill is in its narrow
+     compact form while recording. The width is reported together with the
+     pill's (see the ResizeObserver), so the host window makes room for it. */
   .preview-wrap {
     position: fixed;
     /* Same slot as the context strip: 40 px pill at bottom:40 + 6 gap. */
@@ -1036,7 +1104,8 @@
   }
   .preview-bubble {
     box-sizing: border-box;
-    max-width: 100%;
+    width: 300px;
+    flex-shrink: 0;
     padding: 8px 14px;
     border-radius: var(--r-lg);
     background: oklch(0.20 0 0 / 0.93);

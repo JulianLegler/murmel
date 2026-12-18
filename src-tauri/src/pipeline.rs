@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 
 const MAX_RECORDING_SECS: u64 = 60 * 60; // 60 minutes
+
+/// Recordings shorter than this are treated as a slipped hotkey rather than
+/// speech and are dropped before any API call. Well under the length of even
+/// a clipped single syllable, so real utterances aren't at risk.
+const MIN_RECORDING_MS: u64 = 250;
 /// Target chunk length when splitting a long recording for Whisper upload.
 /// 16 kHz mono ⇒ 1.92 MB/min, so 10 min ≈ 19 MB — safely under 25 MB.
 const UPLOAD_CHUNK_SECS: u32 = 10 * 60;
@@ -174,9 +179,6 @@ struct ActiveRecording {
     /// captured context. Sent as the prompt of the live session and of the
     /// batch upload.
     stt_prompt: Option<String>,
-    /// Full captured context, taken once at recording start. Feeds the
-    /// refine step and the history flags.
-    context_text: Option<String>,
     /// Effective language code (app-rule > default-rule > global-setting).
     effective_language: Option<String>,
     /// Name of the most-specific app rule that contributed to the resolution
@@ -399,25 +401,20 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
         });
 
-        // One-shot context: taken once here for every mode. It feeds the
-        // transcription prompt (live and batch), the refine step and the
-        // history flags.
-        let captured = self.context_store.take();
-        if captured.is_some() {
-            (self.on_event)(PipelineEvent::ContextConsumed);
-        }
+        // The captured context is only peeked at here, for the transcription
+        // prompt (live and batch). It is consumed in `finish_recording`, so a
+        // slipped hotkey or an ESC cancel leaves it lined up for the next try.
         let stt_prompt: Option<String> = match (
             !glossary.is_empty(),
-            captured
-                .as_ref()
-                .map(|c| crate::context::truncate_for_whisper_prompt(&c.text)),
+            self.context_store
+                .peek_text()
+                .map(|t| crate::context::truncate_for_whisper_prompt(&t)),
         ) {
             (false, None) => None,
             (true, None) => Some(glossary.clone()),
             (false, Some(c)) => Some(c),
             (true, Some(c)) => Some(format!("{glossary}\n\n{c}")),
         };
-        let context_text: Option<String> = captured.map(|c| c.text);
 
         let (live_enabled, live_model) = {
             let s = self.settings.lock().await;
@@ -470,7 +467,6 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             level_shutdown: level_shutdown_tx,
             paste_mode,
             stt_prompt,
-            context_text,
             effective_language,
             app_rule_name,
         })
@@ -637,13 +633,15 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let ms = duration_ms(&samples, sample_rate, channels);
         tracing::info!(ms, sample_rate, channels, "recording stopped");
 
-        if ms < 300 {
-            // Too short to contain speech. Committing an empty buffer is a
-            // server error, so the session is closed without a commit.
+        if ms < 300 || recording_ms < MIN_RECORDING_MS {
+            // A slipped hotkey, too short to contain speech. Committing an
+            // empty buffer is a server error, so the session is closed
+            // without a commit. The captured context stays untouched.
+            tracing::info!(ms, recording_ms, "recording too short, discarding");
             if let Some(live) = &live {
                 let _ = live.cmd_tx.send(LiveCmd::Close);
             }
-            (self.on_event)(PipelineEvent::Done);
+            (self.on_event)(PipelineEvent::Cancelled);
             return;
         }
         // Stop preview events right now, not when the spawned task first
@@ -654,7 +652,6 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let me = self.clone();
         let paste_mode = active.paste_mode;
         let stt_prompt = active.stt_prompt;
-        let context_text = active.context_text;
         let effective_language = active.effective_language;
         let app_rule_name = active.app_rule_name;
         // Spawned so run_loop stays responsive (ESC cancel, next hotkey)
@@ -667,7 +664,6 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 live,
                 paste_mode,
                 stt_prompt,
-                context_text,
                 effective_language,
                 app_rule_name,
                 recording_started_at,
@@ -691,7 +687,6 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         live: Option<LiveCtx>,
         paste_mode: PasteMode,
         stt_prompt: Option<String>,
-        context_text: Option<String>,
         effective_language: Option<String>,
         app_rule_name: Option<String>,
         recording_started_at: Instant,
@@ -773,6 +768,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             return;
         }
 
+        // The recording is kept: consume the one-shot context now. It feeds
+        // the refine step and the history flags.
+        let context_text: Option<String> = self.context_store.take().map(|c| c.text);
+        if context_text.is_some() {
+            (self.on_event)(PipelineEvent::ContextConsumed);
+        }
         let context_used = context_text.is_some();
         let context_chars = context_text
             .as_ref()
@@ -886,9 +887,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 (batch.text, model)
             }
         };
-        if raw.is_empty() && timings.stt_ms.is_none() {
-            // The live session heard nothing in a very short recording.
-            (self.on_event)(PipelineEvent::Done);
+        // Nothing was actually said: a brushed hotkey, a cough, silence.
+        // Sending an empty string through refine costs a full round trip and
+        // then pastes nothing, so stop here instead.
+        if raw.trim().is_empty() {
+            tracing::info!("empty transcript, skipping refine and paste");
+            (self.on_event)(PipelineEvent::Cancelled);
             return;
         }
         let cost = make_cost(stt_model_name, stt_cost_usd, bytes_sent, bytes_received, timings);

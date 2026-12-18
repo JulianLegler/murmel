@@ -105,11 +105,14 @@ recording start is not delayed by the network.
 
 ### Captured context and API key at recording start
 
-- Captured context is taken once at recording start in every mode (today the
-  buffered path takes it after release). It is stored on `ActiveRecording` and
-  feeds the session prompt, the batch fallback prompt, the refine step and the
-  history flags. No second `take()` anywhere. `ContextConsumed` is emitted at
-  start, so the context strip clears and frees the spot for the preview bubble.
+- Captured context is peeked at recording start in every mode and feeds the
+  session prompt and the batch fallback prompt. It is consumed exactly once in
+  `finish_recording`, after the too-short and cancel checks, and then feeds
+  the refine step and the history flags. A slipped hotkey or an ESC cancel
+  therefore leaves the context lined up. (Revised after merging the
+  collaborator's fix that protects the context from slipped hotkeys; the
+  first draft consumed it at start.) While the strip is visible during
+  recording, the preview bubble sits above it.
 - Live paste mode now uses the context as session prompt too, so the overlay's
   "Wird im Live-Modus nicht genutzt" warning is removed.
 - A missing OpenAI key is reported at hotkey press in every mode (today the

@@ -15,6 +15,7 @@ mod context;
 mod ctrlc_watch;
 mod inject;
 mod hotkey;
+mod modkey;
 mod history;
 mod selection;
 mod pipeline;
@@ -44,6 +45,88 @@ use tokio::sync::{mpsc, Mutex};
 struct DispatcherCell(HotkeyDispatcher);
 unsafe impl Send for DispatcherCell {}
 unsafe impl Sync for DispatcherCell {}
+
+/// Registers `binding` with whichever backend can express it and hands back
+/// the event stream. Modifier-only combos (`Ctrl + Win`, no main key) go
+/// through the low-level keyboard hook in [`modkey`]; everything else uses
+/// the `RegisterHotKey`-based dispatcher.
+///
+/// `toggle_on_release` only matters for the hook — see [`modkey`] for why a
+/// bare modifier combo has to wait for the release in toggle mode.
+/// Returns the dispatcher id (needed to unregister later; `None` for the
+/// hook-based path, where dropping the receiver is enough) and the stream.
+fn register_binding(
+    dispatcher: &HotkeyDispatcher,
+    binding: &HotkeyBinding,
+    toggle_on_release: bool,
+) -> anyhow::Result<(Option<u32>, mpsc::UnboundedReceiver<crate::hotkey::HotkeyEvent>)> {
+    if crate::hotkey::is_modifier_only(binding) {
+        Ok((
+            None,
+            crate::modkey::register(&binding.modifiers, toggle_on_release)?,
+        ))
+    } else {
+        let (id, rx) = dispatcher.register_with_id(binding)?;
+        Ok((Some(id), rx))
+    }
+}
+
+/// Lets the hotkey be swapped while the app runs.
+///
+/// The pipeline is handed one long-lived receiver at startup; a forwarder
+/// task pumps whichever binding is currently registered into it. Re-binding
+/// therefore means registering a new source and posting its receiver here,
+/// rather than restarting the pipeline.
+struct HotkeyControl {
+    reload: mpsc::UnboundedSender<mpsc::UnboundedReceiver<crate::hotkey::HotkeyEvent>>,
+    current_id: std::sync::Mutex<Option<u32>>,
+}
+
+/// Tells the settings UI whether the current binding is actually live.
+/// A failed registration used to be a log line nobody read.
+fn emit_hotkey_status(app: &tauri::AppHandle, ok: bool, message: String) {
+    let _ = app.emit(
+        "hotkey_status",
+        serde_json::json!({ "ok": ok, "message": message }),
+    );
+}
+
+/// Drops the previous binding and registers `binding` in its place. Must hop
+/// to the main thread: the dispatcher owns an HWND that belongs there.
+fn reapply_hotkey(app: &tauri::AppHandle, binding: HotkeyBinding, toggle_on_release: bool) {
+    let Some(dispatcher) = app.try_state::<Arc<std::sync::Mutex<DispatcherCell>>>() else {
+        return;
+    };
+    let Some(ctl) = app.try_state::<Arc<HotkeyControl>>() else {
+        return;
+    };
+    let dispatcher = dispatcher.inner().clone();
+    let ctl = ctl.inner().clone();
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        let d = dispatcher.lock().unwrap();
+        if let Some(old) = ctl.current_id.lock().unwrap().take() {
+            if let Err(e) = d.0.unregister(old) {
+                tracing::warn!(error = %e, "unregistering previous hotkey failed");
+            }
+        }
+        match register_binding(&d.0, &binding, toggle_on_release) {
+            Ok((id, rx)) => {
+                *ctl.current_id.lock().unwrap() = id;
+                // Dropping the old receiver on the forwarder side also
+                // retires any hook route left over from a modifier-only
+                // binding.
+                let _ = ctl.reload.send(rx);
+                tracing::info!(hotkey = ?binding, "hotkey re-registered");
+                emit_hotkey_status(&app, true, String::new());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "hotkey re-registration failed");
+                emit_hotkey_status(&app, false, e.to_string());
+            }
+        }
+    });
+}
 
 /// Toggles the Esc-cancel global hotkey on/off. **Must** be invoked on the
 /// Tauri main thread (the thread that owns the dispatcher's HWND) — call
@@ -113,7 +196,22 @@ async fn save_settings(
 ) -> Result<(), String> {
     let path = Settings::config_path().map_err(|e| e.to_string())?;
     new.save(&path).map_err(|e| e.to_string())?;
-    *state.settings.lock().await = new;
+    let rebind = {
+        let mut guard = state.settings.lock().await;
+        // Trigger mode matters too: a modifier-only binding fires on press or
+        // on clean release depending on it.
+        let changed =
+            guard.hotkey != new.hotkey || guard.trigger_mode != new.trigger_mode;
+        *guard = new;
+        changed.then(|| (guard.hotkey.clone(), guard.trigger_mode))
+    };
+    if let Some((binding, mode)) = rebind {
+        reapply_hotkey(
+            &app,
+            binding,
+            mode == crate::settings::TriggerMode::Toggle,
+        );
+    }
     let _ = app.emit("presets_changed", ());
     Ok(())
 }
@@ -375,6 +473,14 @@ const TRAY_GAP_PX: f64 = 6.0;
 /// region extends to the full window so the open dropdown can be clicked.
 static OVERLAY_EXPANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// False while the overlay renders nothing at all — i.e. the pill is switched
+/// off and no dictation is in flight. Without this the cursor-polling thread
+/// would still carve an interactive region out of the bottom-centre of the
+/// screen, and a fully invisible window would swallow clicks meant for the
+/// app underneath.
+static OVERLAY_INTERACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
 /// Move the overlay to the bottom-center of whichever monitor contains the
 /// cursor right now. The window's size never changes — it's always the full
 /// 340x240 — only its position; the empty area above the pill is rendered
@@ -424,6 +530,13 @@ fn reposition_overlay_to_cursor(app: &tauri::AppHandle) {
 #[tauri::command]
 async fn set_overlay_expanded(expanded: bool) -> Result<(), String> {
     OVERLAY_EXPANDED.store(expanded, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Told by the overlay frontend whether it is drawing anything right now.
+#[tauri::command]
+async fn set_overlay_interactive(interactive: bool) -> Result<(), String> {
+    OVERLAY_INTERACTIVE.store(interactive, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -654,7 +767,9 @@ fn spawn_cursor_passthrough_thread(app: tauri::AppHandle) {
             let in_x = cursor.x >= win_pos.x as f64
                 && cursor.x < win_pos.x as f64 + win_size.width as f64;
             let in_y = cursor.y >= active_top && cursor.y < active_bottom;
-            let want_passthrough = !(in_x && in_y);
+            let interactive =
+                OVERLAY_INTERACTIVE.load(std::sync::atomic::Ordering::Acquire);
+            let want_passthrough = !interactive || !(in_x && in_y);
             if want_passthrough != last_passthrough {
                 if let Err(e) = overlay.set_ignore_cursor_events(want_passthrough) {
                     tracing::warn!(error = %e, "set_ignore_cursor_events failed");
@@ -673,10 +788,16 @@ pub fn run() {
     tracing::info!("murmel starting");
     migration::migrate_keyring();
     let cfg_path = Settings::config_path().expect("config path");
-    let settings = Settings::load(&cfg_path).unwrap_or_else(|e| {
+    let mut settings = Settings::load(&cfg_path).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "settings load failed, using defaults");
         Settings::default()
     });
+    if migration::migrate_stale_defaults(&mut settings) {
+        if let Err(e) = settings.save(&cfg_path) {
+            tracing::warn!(error = %e, "could not persist migrated defaults");
+        }
+    }
+    let settings = settings;
     tracing::info!(hotkey = ?settings.hotkey, "loaded settings");
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringStore::new());
     let openai = secrets.get(KEY_OPENAI).ok().flatten().unwrap_or_default();
@@ -728,6 +849,7 @@ pub fn run() {
     };
 
     let initial_hotkey = settings.hotkey.clone();
+    let initial_toggle_mode = settings.trigger_mode == crate::settings::TriggerMode::Toggle;
     let start_hidden = settings.start_hidden;
 
     let context_store: Arc<crate::context::ContextStore> =
@@ -752,6 +874,7 @@ pub fn run() {
             delete_history_entry,
             clear_history,
             set_overlay_expanded,
+            set_overlay_interactive,
             set_overlay_width,
             clear_context,
             get_context_preview,
@@ -979,18 +1102,71 @@ pub fn run() {
                 .build(app)?;
 
             let dispatcher = HotkeyDispatcher::new().map_err(|e| e.to_string())?;
-            let hk_rx = match dispatcher.register(&initial_hotkey) {
-                Ok(rx) => {
-                    tracing::info!(hotkey = ?initial_hotkey, "hotkey registered");
-                    Some(rx)
+            let (initial_id, initial_rx) =
+                match register_binding(&dispatcher, &initial_hotkey, initial_toggle_mode) {
+                    Ok((id, rx)) => {
+                        tracing::info!(hotkey = ?initial_hotkey, "hotkey registered");
+                        (id, Some(rx))
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "hotkey registration failed; app runs without a hotkey until it's rebound");
+                        let h = app_handle.clone();
+                        let msg = e.to_string();
+                        // The settings window isn't listening yet, so give it
+                        // a moment before announcing the bad binding.
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            emit_hotkey_status(&h, false, msg);
+                        });
+                        (None, None)
+                    }
+                };
+
+            // The pipeline reads this one receiver for the whole run; the
+            // forwarder below decides what feeds it. Keeping the pipeline
+            // alive even with no valid binding means a broken hotkey no
+            // longer takes the tray, overlay and TTS down with it.
+            let (hk_out_tx, hk_out_rx) = mpsc::unbounded_channel();
+            let (reload_tx, mut reload_rx) =
+                mpsc::unbounded_channel::<mpsc::UnboundedReceiver<crate::hotkey::HotkeyEvent>>();
+            tauri::async_runtime::spawn(async move {
+                let mut cur = initial_rx;
+                loop {
+                    match cur.take() {
+                        Some(mut rx) => {
+                            tokio::select! {
+                                next = reload_rx.recv() => match next {
+                                    // The old `rx` is deliberately dropped here.
+                                    Some(n) => cur = Some(n),
+                                    None => return,
+                                },
+                                ev = rx.recv() => match ev {
+                                    Some(e) => {
+                                        if hk_out_tx.send(e).is_err() {
+                                            return;
+                                        }
+                                        cur = Some(rx);
+                                    }
+                                    // Source retired; idle until a rebind.
+                                    None => {}
+                                },
+                            }
+                        }
+                        None => match reload_rx.recv().await {
+                            Some(n) => cur = Some(n),
+                            None => return,
+                        },
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "hotkey registration failed; continuing without push-to-talk");
-                    None
-                }
-            };
+            });
+
             let dispatcher: Arc<std::sync::Mutex<DispatcherCell>> =
                 Arc::new(std::sync::Mutex::new(DispatcherCell(dispatcher)));
+            app.manage(dispatcher.clone());
+            app.manage(Arc::new(HotkeyControl {
+                reload: reload_tx,
+                current_id: std::sync::Mutex::new(initial_id),
+            }));
             let esc_state: Arc<std::sync::Mutex<Option<u32>>> =
                 Arc::new(std::sync::Mutex::new(None));
             let cancel_slot: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>> =
@@ -1025,8 +1201,10 @@ pub fn run() {
             };
             let tts_rx = {
                 let d = dispatcher.lock().unwrap();
-                match d.0.register(&tts_hk) {
-                    Ok(rx) => Some(rx),
+                // TTS is a tap action, so a modifier-only binding should fire
+                // once on a clean release rather than on press *and* release.
+                match register_binding(&d.0, &tts_hk, true) {
+                    Ok((_id, rx)) => Some(rx),
                     Err(e) => {
                         tracing::warn!(error = %e, "tts hotkey registration failed");
                         None
@@ -1208,18 +1386,16 @@ pub fn run() {
                 tts_service.clone(),
             ));
             cancel_slot.set(pipeline.cancel_handle()).ok();
-            if let Some(hk_rx) = hk_rx {
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("pipeline runtime");
-                    let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, async move {
-                        pipeline.run_loop(hk_rx).await;
-                    });
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("pipeline runtime");
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, async move {
+                    pipeline.run_loop(hk_out_rx).await;
                 });
-            }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())

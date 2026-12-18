@@ -1,6 +1,27 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// The default "Clean-up" instruction.
+///
+/// Deliberately written as a *transcription* prompt rather than an *editing*
+/// one: the earlier version told the model to "correct grammar" and "preserve
+/// style", which models happily read as licence to rewrite whole sentences.
+/// Everything here pushes the other way — the output should still sound like
+/// the person who dictated it.
+pub const CLEANUP_PROMPT: &str = "You are a transcription clean-up tool, not an editor. \
+Return the speaker's own words with only these changes: drop filler words and hesitations \
+(uh, um, äh, ähm, like, halt, sozusagen), drop stutters and false starts, and fix \
+punctuation, capitalisation and obvious speech-recognition errors. \
+Keep the speaker's exact wording, tone, slang, sentence structure and level of formality. \
+Do not rephrase, shorten, expand, reorder, summarise or otherwise improve anything. \
+Never translate — always answer in the language the speaker used. \
+If the input is already clean, return it unchanged. \
+Reply with only the resulting text: no preamble, no comments, no quotation marks.";
+
+/// The prompt shipped before the clean-up preset was made less aggressive.
+/// Used by the migration to recognise an untouched default.
+pub const LEGACY_CLEANUP_PROMPT: &str = "Remove filler words (uh, um, like), correct obvious grammar mistakes. Preserve style and content. Reply with only the corrected text.";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Preset {
     pub id: String,
@@ -34,7 +55,7 @@ impl PresetStore {
         let cleanup = Preset {
             id: Uuid::new_v4().to_string(),
             name: "Clean-up".into(),
-            system_prompt: "Remove filler words (uh, um, like), correct obvious grammar mistakes. Preserve style and content. Reply with only the corrected text.".into(),
+            system_prompt: CLEANUP_PROMPT.into(),
             model_override: None,
             skip_refine: false,
         };
