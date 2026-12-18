@@ -1185,6 +1185,7 @@ pub fn run() {
                             Some(false)
                         }
                         PipelineEvent::SelectionDetected { .. }
+                        | PipelineEvent::Preview { .. }
                         | PipelineEvent::ContextConsumed => None,
                     };
                     if let Some(want) = want_esc {

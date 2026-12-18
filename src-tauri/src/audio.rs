@@ -157,13 +157,6 @@ impl Recorder {
             .unwrap_or_default()
     }
 
-    pub fn start(
-        device_name: Option<&str>,
-        level_tx: mpsc::UnboundedSender<LevelEvent>,
-    ) -> anyhow::Result<Self> {
-        Self::start_with_chunk_sink(device_name, level_tx, None)
-    }
-
     pub fn start_with_chunk_sink(
         device_name: Option<&str>,
         level_tx: mpsc::UnboundedSender<LevelEvent>,

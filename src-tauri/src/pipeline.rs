@@ -27,6 +27,8 @@ const UPLOAD_CHUNK_FLEX_SECS: u32 = 30;
 pub enum PipelineEvent {
     SelectionDetected { chars: usize },
     Recording { level: f32 },
+    /// Tail of the running live transcript while recording.
+    Preview { text: String },
     Transcribing { estimated_secs: f32 },
     Refining { estimated_secs: f32 },
     Done,
@@ -68,37 +70,117 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
     cancel: Arc<AtomicBool>,
 }
 
-struct LiveCtx {
-    session: RealtimeSession,
-    transcript: Arc<std::sync::Mutex<String>>,
-    bytes_sent: Arc<std::sync::atomic::AtomicU64>,
-    bytes_received: Arc<std::sync::atomic::AtomicU64>,
+/// State shared between the live-session task and the pipeline. The task
+/// writes, `finish_recording` reads once the session has ended.
+struct LiveShared {
+    /// Concatenated transcript deltas received so far. In Live paste mode
+    /// this is exactly what has been typed into the target field.
+    transcript: std::sync::Mutex<String>,
+    /// Authoritative final transcript from the server's `completed` event.
+    completed: std::sync::Mutex<Option<String>>,
+    /// First reason the session became unusable (connect failure, server
+    /// error, socket drop). Only set while no final transcript exists.
+    failure: std::sync::Mutex<Option<String>>,
+    /// Notified once when the session has a final transcript or has failed.
+    /// `notify_one` stores a permit, so a failure during recording is still
+    /// seen by the waiter that only starts after the hotkey is released.
+    ended: tokio::sync::Notify,
+    /// While true, deltas are forwarded to the overlay as `Preview` events.
+    /// Cleared at hotkey release so late deltas cannot re-open the bubble.
+    preview_on: AtomicBool,
+    bytes_sent: std::sync::atomic::AtomicU64,
+    bytes_received: std::sync::atomic::AtomicU64,
     /// Wall-clock cost of `RealtimeSession::start` (WS open + session.update).
-    ws_connect_ms: u64,
+    ws_connect_ms: std::sync::Mutex<Option<u64>>,
     /// Set on the first transcript delta. Used to derive
     /// `time_to_first_delta_ms` relative to `active.started`.
-    first_delta_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    first_delta_at: std::sync::Mutex<Option<Instant>>,
+}
+
+impl LiveShared {
+    fn new(preview_on: bool) -> Self {
+        Self {
+            transcript: std::sync::Mutex::new(String::new()),
+            completed: std::sync::Mutex::new(None),
+            failure: std::sync::Mutex::new(None),
+            ended: tokio::sync::Notify::new(),
+            preview_on: AtomicBool::new(preview_on),
+            bytes_sent: std::sync::atomic::AtomicU64::new(0),
+            bytes_received: std::sync::atomic::AtomicU64::new(0),
+            ws_connect_ms: std::sync::Mutex::new(None),
+            first_delta_at: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Record that the session is unusable. A no-op once a final transcript
+    /// has arrived (errors on teardown must not discard a good result).
+    fn fail(&self, reason: String) {
+        if self.completed.lock().map(|c| c.is_some()).unwrap_or(false) {
+            return;
+        }
+        if let Ok(mut f) = self.failure.lock() {
+            if f.is_none() {
+                *f = Some(reason);
+            }
+        }
+        self.ended.notify_one();
+    }
+}
+
+enum LiveCmd {
+    /// Flush the remaining audio and commit the buffer (hotkey released).
+    Commit,
+    /// Tear the session down.
+    Close,
+}
+
+struct LiveCtx {
+    cmd_tx: mpsc::UnboundedSender<LiveCmd>,
+    shared: Arc<LiveShared>,
+    model: String,
+}
+
+struct BatchTranscript {
+    text: String,
+    bytes_sent: u64,
+    bytes_received: u64,
+}
+
+/// Last `n` characters of `s`, for the overlay's live preview bubble.
+fn tail_chars(s: &str, n: usize) -> String {
+    let count = s.chars().count();
+    if count <= n {
+        s.to_string()
+    } else {
+        s.chars().skip(count - n).collect()
+    }
 }
 
 struct ActiveRecording {
     rec: Recorder,
     started: Instant,
+    /// Running realtime session, present in Live paste mode and whenever
+    /// live transcription is enabled. The full audio is buffered locally
+    /// either way, so the batch path can take over if the session fails.
     live: Option<LiveCtx>,
     /// Signals the level-event ticker task to exit immediately. Without this,
     /// the 33-ms `tick.tick()` branch can fire one more `Recording` event
-    /// after the recorder is dropped — that bounce reaches the on_event
+    /// after the recorder is dropped. That bounce reaches the on_event
     /// closure and re-registers the global ESC hotkey we just released.
     level_shutdown: tokio::sync::oneshot::Sender<()>,
-    /// Snapshotted at recording start: merged glossary text from the matched
-    /// app-rule and the default rule, and the effective language code (after
-    /// applying app-rule > default-rule > global-setting precedence). For
-    /// buffered modes these flow into `process()`; for Live mode they are
-    /// already attached to the running realtime session.
-    glossary: String,
+    /// Paste mode snapshotted at recording start.
+    paste_mode: PasteMode,
+    /// Snapshotted at recording start: app-rule glossary plus the truncated
+    /// captured context. Sent as the prompt of the live session and of the
+    /// batch upload.
+    stt_prompt: Option<String>,
+    /// Full captured context, taken once at recording start. Feeds the
+    /// refine step and the history flags.
+    context_text: Option<String>,
+    /// Effective language code (app-rule > default-rule > global-setting).
     effective_language: Option<String>,
     /// Name of the most-specific app rule that contributed to the resolution
     /// (or `None` if neither a default nor a matching app rule applied).
-    /// Stored so `process()` can attach it to the history entry.
     app_rule_name: Option<String>,
 }
 
@@ -227,7 +309,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                             tracing::info!("recording cancelled by user");
                             let _ = active.level_shutdown.send(());
                             if let Some(live) = &active.live {
-                                live.session.close();
+                                let _ = live.cmd_tx.send(LiveCmd::Close);
                             }
                             let _ = active.rec.stop();
                             (self.on_event)(PipelineEvent::Cancelled);
@@ -261,6 +343,15 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         // new recording.
         self.cancel.store(false, Ordering::Release);
         self.tts_service.cancel_for_recording();
+
+        // Fail before the user starts talking: both the live session and the
+        // batch upload need the OpenAI key.
+        let key = self
+            .secrets
+            .get(KEY_OPENAI)
+            .map_err(|e| e.to_string())?
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| "Set your OpenAI API key in Settings".to_string())?;
 
         // Sample the foreground app once and resolve the matching rule.
         // PTT does not steal focus, so the foreground here is the user's
@@ -308,155 +399,227 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
         });
 
-        match paste_mode {
-            PasteMode::Live => {
-                let key = self
-                    .secrets
-                    .get(KEY_OPENAI)
-                    .map_err(|e| e.to_string())?
-                    .filter(|k| !k.is_empty())
-                    .ok_or_else(|| "Set your OpenAI API key in Settings".to_string())?;
-                // One-shot context: Live mode discards but still consumes
-                // (so the strip clears at recording start).
-                if self.context_store.take().is_some() {
-                    (self.on_event)(PipelineEvent::ContextConsumed);
-                    tracing::info!("live: context captured but Live mode does not use it");
+        // One-shot context: taken once here for every mode. It feeds the
+        // transcription prompt (live and batch), the refine step and the
+        // history flags.
+        let captured = self.context_store.take();
+        if captured.is_some() {
+            (self.on_event)(PipelineEvent::ContextConsumed);
+        }
+        let stt_prompt: Option<String> = match (
+            !glossary.is_empty(),
+            captured
+                .as_ref()
+                .map(|c| crate::context::truncate_for_whisper_prompt(&c.text)),
+        ) {
+            (false, None) => None,
+            (true, None) => Some(glossary.clone()),
+            (false, Some(c)) => Some(c),
+            (true, Some(c)) => Some(format!("{glossary}\n\n{c}")),
+        };
+        let context_text: Option<String> = captured.map(|c| c.text);
+
+        let (live_enabled, live_model) = {
+            let s = self.settings.lock().await;
+            (s.live_transcription, s.live_model.clone())
+        };
+        let type_live = matches!(paste_mode, PasteMode::Live);
+        let use_live = type_live || live_enabled;
+
+        // The recorder starts first so no speech is lost while the socket is
+        // still connecting; chunks queue in the channel until it is up.
+        let (chunk_tx, chunk_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+        let rec = Recorder::start_with_chunk_sink(
+            device.as_deref(),
+            lvl_tx,
+            use_live.then_some(chunk_tx),
+        )
+        .map_err(|e| format!("microphone: {e}"))?;
+        tracing::info!(live = use_live, "recording started");
+
+        let live = if use_live {
+            let shared = Arc::new(LiveShared::new(!type_live));
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<LiveCmd>();
+            tokio::task::spawn_local(Self::run_live_session(
+                self.on_event.clone(),
+                shared.clone(),
+                key,
+                live_model.clone(),
+                effective_language.clone(),
+                stt_prompt.clone(),
+                rec.sample_rate(),
+                rec.channels(),
+                chunk_rx,
+                cmd_rx,
+                type_live,
+            ));
+            Some(LiveCtx {
+                cmd_tx,
+                shared,
+                model: live_model,
+            })
+        } else {
+            None
+        };
+
+        (self.on_event)(PipelineEvent::Recording { level: 0.0 });
+        Ok(ActiveRecording {
+            rec,
+            started: Instant::now(),
+            live,
+            level_shutdown: level_shutdown_tx,
+            paste_mode,
+            stt_prompt,
+            context_text,
+            effective_language,
+            app_rule_name,
+        })
+    }
+
+    /// Owns one realtime transcription session for the lifetime of a
+    /// recording: connects, pumps audio, and collects transcript events.
+    /// Never emits `PipelineEvent::Error`; problems are recorded in `shared`
+    /// so `finish_recording` can fall back to the batch path.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_live_session(
+        on_event: Arc<E>,
+        shared: Arc<LiveShared>,
+        key: String,
+        model: String,
+        language: Option<String>,
+        prompt: Option<String>,
+        sample_rate: u32,
+        channels: u16,
+        mut chunk_rx: mpsc::UnboundedReceiver<Vec<i16>>,
+        mut cmd_rx: mpsc::UnboundedReceiver<LiveCmd>,
+        type_live: bool,
+    ) {
+        use crate::inject::Keystroke;
+
+        let ws_start = Instant::now();
+        let (session, mut events) =
+            match RealtimeSession::start(key, model, language, prompt).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "live: connect failed");
+                    shared.fail(format!("connect: {e}"));
+                    return;
                 }
-                let model = "gpt-4o-mini-transcribe".to_string();
-                let live_prompt = if glossary.is_empty() { None } else { Some(glossary.clone()) };
-                let ws_start = Instant::now();
-                let (session, mut events) =
-                    RealtimeSession::start(key, model, effective_language.clone(), live_prompt)
-                        .await
-                        .map_err(|e| format!("realtime: {e}"))?;
-                let ws_connect_ms = ws_start.elapsed().as_millis() as u64;
-                let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<i16>>();
-                let rec = Recorder::start_with_chunk_sink(device.as_deref(), lvl_tx, Some(chunk_tx))
-                    .map_err(|e| format!("microphone: {e}"))?;
-                let sample_rate = rec.sample_rate();
-                let channels = rec.channels();
-                tracing::info!(sample_rate, channels, "live recording started");
+            };
+        let ws_connect_ms = ws_start.elapsed().as_millis() as u64;
+        if let Ok(mut g) = shared.ws_connect_ms.lock() {
+            *g = Some(ws_connect_ms);
+        }
+        tracing::info!(ws_connect_ms, sample_rate, channels, "live: session ready");
 
-                let bytes_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let bytes_received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut ks = if type_live {
+            match inject::EnigoKeystroke::new() {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    shared.fail(format!("keystroke: {e}"));
+                    session.close();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
-                // Drain raw audio chunks → resample → send to session.
-                let session_for_audio = session.clone();
-                let bytes_sent_for_audio = bytes_sent.clone();
-                tokio::task::spawn_local(async move {
-                    use std::sync::atomic::Ordering;
-                    let mut last_log = Instant::now();
-                    while let Some(chunk) = chunk_rx.recv().await {
-                        let pcm = realtime::resample_to_24k_pcm16(&chunk, sample_rate, channels);
-                        if !pcm.is_empty() {
-                            bytes_sent_for_audio
-                                .fetch_add(pcm.len() as u64, Ordering::Release);
-                            session_for_audio.send_audio(pcm);
-                            if last_log.elapsed() >= Duration::from_secs(2) {
-                                tracing::info!(
-                                    bytes_sent = bytes_sent_for_audio.load(Ordering::Acquire),
-                                    "live: audio progress"
-                                );
-                                last_log = Instant::now();
+        let send_chunk = |chunk: Vec<i16>| {
+            let pcm = realtime::resample_to_24k_pcm16(&chunk, sample_rate, channels);
+            if !pcm.is_empty() {
+                shared
+                    .bytes_sent
+                    .fetch_add(pcm.len() as u64, Ordering::Release);
+                session.send_audio(pcm);
+            }
+        };
+
+        let mut audio_open = true;
+        loop {
+            tokio::select! {
+                chunk = chunk_rx.recv(), if audio_open => {
+                    match chunk {
+                        Some(c) => send_chunk(c),
+                        None => audio_open = false,
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(LiveCmd::Commit) => {
+                            // The recorder is already stopped, so everything
+                            // it captured is sitting in the channel.
+                            while let Ok(c) = chunk_rx.try_recv() {
+                                send_chunk(c);
                             }
+                            audio_open = false;
+                            session.commit();
+                            tracing::info!(
+                                bytes_sent = shared.bytes_sent.load(Ordering::Acquire),
+                                "live: committed"
+                            );
+                        }
+                        Some(LiveCmd::Close) | None => {
+                            session.close();
+                            break;
                         }
                     }
-                    tracing::info!(
-                        bytes_sent = bytes_sent_for_audio.load(Ordering::Acquire),
-                        "live: audio drain finished"
-                    );
-                });
-
-                // Drain server events → type deltas + accumulate transcript.
-                let transcript = Arc::new(std::sync::Mutex::new(String::new()));
-                let transcript_for_events = transcript.clone();
-                let bytes_received_for_events = bytes_received.clone();
-                let on_event_for_events = self.on_event.clone();
-                let first_delta_at: Arc<std::sync::Mutex<Option<Instant>>> =
-                    Arc::new(std::sync::Mutex::new(None));
-                let first_delta_for_events = first_delta_at.clone();
-                tokio::task::spawn_local(async move {
-                    let mut ks = match inject::EnigoKeystroke::new() {
-                        Ok(k) => k,
-                        Err(e) => {
-                            (on_event_for_events)(PipelineEvent::Error {
-                                message: format!("keystroke: {e}"),
-                            });
-                            return;
-                        }
-                    };
-                    use crate::inject::Keystroke;
-                    while let Some(ev) = events.recv().await {
-                        match ev {
-                            RealtimeEvent::Delta(s) => {
-                                use std::sync::atomic::Ordering;
-                                bytes_received_for_events
-                                    .fetch_add(s.len() as u64, Ordering::Release);
-                                if let Ok(mut g) = first_delta_for_events.lock() {
-                                    if g.is_none() {
-                                        *g = Some(Instant::now());
-                                    }
+                }
+                ev = events.recv() => {
+                    match ev {
+                        Some(RealtimeEvent::Delta(s)) => {
+                            shared
+                                .bytes_received
+                                .fetch_add(s.len() as u64, Ordering::Release);
+                            if let Ok(mut g) = shared.first_delta_at.lock() {
+                                if g.is_none() {
+                                    *g = Some(Instant::now());
                                 }
+                            }
+                            if let Some(ks) = ks.as_mut() {
                                 if let Err(e) = ks.type_text(&s) {
                                     tracing::warn!(error = %e, "live type_text failed");
                                 }
-                                if let Ok(mut t) = transcript_for_events.lock() {
+                            }
+                            let tail = match shared.transcript.lock() {
+                                Ok(mut t) => {
                                     t.push_str(&s);
+                                    tail_chars(&t, 300)
                                 }
+                                Err(_) => String::new(),
+                            };
+                            if shared.preview_on.load(Ordering::Acquire) {
+                                (on_event)(PipelineEvent::Preview { text: tail });
                             }
-                            RealtimeEvent::Completed(full) => {
-                                tracing::info!(len = full.len(), "live: transcription completed");
-                                if let Ok(mut t) = transcript_for_events.lock() {
-                                    if t.is_empty() {
-                                        *t = full;
+                        }
+                        Some(RealtimeEvent::Completed(full)) => {
+                            tracing::info!(len = full.len(), "live: transcription completed");
+                            if let Ok(mut c) = shared.completed.lock() {
+                                match c.as_mut() {
+                                    Some(prev) => {
+                                        prev.push(' ');
+                                        prev.push_str(full.trim());
                                     }
+                                    None => *c = Some(full),
                                 }
                             }
-                            RealtimeEvent::Error(msg) => {
-                                tracing::warn!(error = %msg, "live: server error");
-                                (on_event_for_events)(PipelineEvent::Error {
-                                    message: format!("realtime: {msg}"),
-                                });
-                            }
-                            RealtimeEvent::Closed => break,
+                            shared.ended.notify_one();
+                        }
+                        Some(RealtimeEvent::Error(msg)) => {
+                            tracing::warn!(error = %msg, "live: session error");
+                            shared.fail(msg);
+                            session.close();
+                            break;
+                        }
+                        Some(RealtimeEvent::Closed) | None => {
+                            shared.fail("connection closed".into());
+                            break;
                         }
                     }
-                });
-
-                (self.on_event)(PipelineEvent::Recording { level: 0.0 });
-                Ok(ActiveRecording {
-                    rec,
-                    started: Instant::now(),
-                    live: Some(LiveCtx {
-                        session,
-                        transcript,
-                        bytes_sent,
-                        bytes_received,
-                        ws_connect_ms,
-                        first_delta_at,
-                    }),
-                    level_shutdown: level_shutdown_tx,
-                    glossary: glossary.clone(),
-                    effective_language: effective_language.clone(),
-                    app_rule_name: app_rule_name.clone(),
-                })
-            }
-            _ => {
-                let rec = Recorder::start(device.as_deref(), lvl_tx)
-                    .map_err(|e| format!("microphone: {e}"))?;
-                tracing::info!("recording started");
-                (self.on_event)(PipelineEvent::Recording { level: 0.0 });
-                Ok(ActiveRecording {
-                    rec,
-                    started: Instant::now(),
-                    live: None,
-                    level_shutdown: level_shutdown_tx,
-                    glossary: glossary.clone(),
-                    effective_language: effective_language.clone(),
-                    app_rule_name: app_rule_name.clone(),
-                })
+                }
             }
         }
+        tracing::info!("live: session task finished");
     }
 
     async fn stop_recording(self: Arc<Self>, active: ActiveRecording) {
@@ -474,79 +637,272 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let ms = duration_ms(&samples, sample_rate, channels);
         tracing::info!(ms, sample_rate, channels, "recording stopped");
 
-        if let Some(live) = live {
-            live.session.commit();
-            // Wait briefly for the server to flush remaining deltas + Completed.
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            live.session.close();
-            let typed = live.transcript.lock().map(|t| t.clone()).unwrap_or_default();
-            let audio_seconds = samples.len() as f32
-                / (sample_rate.max(1) as f32 * channels.max(1) as f32);
-            use std::sync::atomic::Ordering;
-            let stt_model = "gpt-4o-mini-transcribe";
-            let finalize_ms = stop_started_at.elapsed().as_millis() as u64;
-            let time_to_first_delta_ms = live
-                .first_delta_at
-                .lock()
-                .ok()
-                .and_then(|g| *g)
-                .map(|i| i.duration_since(recording_started_at).as_millis() as u64);
-            let total_ms = recording_started_at.elapsed().as_millis() as u64;
-            let timings = crate::history::Timings {
-                recording_ms: Some(recording_ms),
-                ws_connect_ms: Some(live.ws_connect_ms),
-                time_to_first_delta_ms,
-                finalize_ms: Some(finalize_ms),
-                total_ms: Some(total_ms),
-                ..Default::default()
-            };
-            let cost = CostInfo {
-                audio_seconds,
-                stt_cost_usd: pricing::transcription_cost_usd(
-                    stt_model,
-                    audio_seconds,
-                    &typed,
-                ),
-                stt_model: Some(stt_model.into()),
-                refine_model: None,
-                refine_input_tokens: None,
-                refine_output_tokens: None,
-                refine_cost_usd: None,
-                bytes_sent: live.bytes_sent.load(Ordering::Acquire),
-                bytes_received: live.bytes_received.load(Ordering::Acquire),
-                context_used: false,
-                context_chars: 0,
-                app_rule_name: active.app_rule_name.clone(),
-                timings,
-            };
-            self.history.append(typed.clone(), typed.clone(), None, cost);
-            tracing::info!(text_len = typed.len(), "live: done");
+        if ms < 300 {
+            // Too short to contain speech. Committing an empty buffer is a
+            // server error, so the session is closed without a commit.
+            if let Some(live) = &live {
+                let _ = live.cmd_tx.send(LiveCmd::Close);
+            }
             (self.on_event)(PipelineEvent::Done);
             return;
         }
-
-        if ms < 300 {
-            (self.on_event)(PipelineEvent::Done);
-            return;
+        // Stop preview events right now, not when the spawned task first
+        // runs, so no late delta can re-open the bubble.
+        if let Some(live) = &live {
+            live.shared.preview_on.store(false, Ordering::Release);
         }
         let me = self.clone();
-        let glossary = active.glossary;
+        let paste_mode = active.paste_mode;
+        let stt_prompt = active.stt_prompt;
+        let context_text = active.context_text;
         let effective_language = active.effective_language;
         let app_rule_name = active.app_rule_name;
+        // Spawned so run_loop stays responsive (ESC cancel, next hotkey)
+        // while the transcript is finalized.
         tokio::task::spawn_local(async move {
-            me.process(
+            me.finish_recording(
                 samples,
                 sample_rate,
                 channels,
-                glossary,
+                live,
+                paste_mode,
+                stt_prompt,
+                context_text,
                 effective_language,
                 app_rule_name,
+                recording_started_at,
                 recording_ms,
                 stop_started_at,
             )
             .await;
         });
-        tracing::info!("process task spawned");
+        tracing::info!("finish task spawned");
+    }
+
+    /// Runs after the hotkey is released: obtains the raw transcript (from
+    /// the live session, or from the batch upload if there is no usable live
+    /// result) and hands it to the refine/paste stage.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_recording(
+        self: Arc<Self>,
+        samples: Vec<i16>,
+        sample_rate: u32,
+        channels: u16,
+        live: Option<LiveCtx>,
+        paste_mode: PasteMode,
+        stt_prompt: Option<String>,
+        context_text: Option<String>,
+        effective_language: Option<String>,
+        app_rule_name: Option<String>,
+        recording_started_at: Instant,
+        recording_ms: u64,
+        stop_started_at: Instant,
+    ) {
+        let audio_seconds =
+            samples.len() as f32 / (sample_rate.max(1) as f32 * channels.max(1) as f32);
+        let mut timings = crate::history::Timings {
+            recording_ms: Some(recording_ms),
+            ..Default::default()
+        };
+        let mut bytes_sent: u64 = 0;
+        let mut bytes_received: u64 = 0;
+        let mut stt_cost_usd: f32 = 0.0;
+        // What Live paste mode has already typed into the target field.
+        let mut typed_live = String::new();
+        // (final transcript, model) when the live session delivered.
+        let mut live_result: Option<(String, String)> = None;
+
+        if let Some(live) = live {
+            (self.on_event)(PipelineEvent::Transcribing { estimated_secs: 0.5 });
+            let _ = live.cmd_tx.send(LiveCmd::Commit);
+            // Normally the final transcript arrives within a few hundred ms.
+            // The cap grows with the recording so long dictations get a fair
+            // chance before the batch path takes over.
+            let wait = Duration::from_millis(2000 + (audio_seconds / 30.0 * 1000.0) as u64);
+            let timed_out = tokio::time::timeout(wait, live.shared.ended.notified())
+                .await
+                .is_err();
+            let _ = live.cmd_tx.send(LiveCmd::Close);
+
+            let completed = live.shared.completed.lock().ok().and_then(|mut c| c.take());
+            let failure = live.shared.failure.lock().ok().and_then(|f| f.clone());
+            typed_live = live
+                .shared
+                .transcript
+                .lock()
+                .map(|t| t.clone())
+                .unwrap_or_default();
+            timings.ws_connect_ms = live.shared.ws_connect_ms.lock().ok().and_then(|g| *g);
+            timings.time_to_first_delta_ms = live
+                .shared
+                .first_delta_at
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map(|i| i.duration_since(recording_started_at).as_millis() as u64);
+            timings.finalize_ms = Some(stop_started_at.elapsed().as_millis() as u64);
+            bytes_sent += live.shared.bytes_sent.load(Ordering::Acquire);
+            bytes_received += live.shared.bytes_received.load(Ordering::Acquire);
+            stt_cost_usd += pricing::transcription_cost_usd(&live.model, audio_seconds, "");
+
+            let outcome: Result<String, String> = match completed {
+                // An empty transcript is only believable for a very short
+                // recording; otherwise let the batch path have a go.
+                Some(t) if !t.trim().is_empty() || audio_seconds <= 1.0 => Ok(t),
+                Some(_) => Err("empty transcript".into()),
+                None => Err(failure.unwrap_or_else(|| {
+                    if timed_out { "timeout" } else { "no transcript" }.to_string()
+                })),
+            };
+            match outcome {
+                Ok(t) => {
+                    tracing::info!(
+                        text_len = t.len(),
+                        finalize_ms = ?timings.finalize_ms,
+                        "live: final transcript"
+                    );
+                    live_result = Some((t.trim().to_string(), live.model));
+                }
+                Err(reason) => {
+                    tracing::warn!(%reason, "live: no usable transcript, using batch path");
+                    timings.live_fallback_reason = Some(reason);
+                }
+            }
+        }
+        if self.check_cancel() {
+            return;
+        }
+
+        let context_used = context_text.is_some();
+        let context_chars = context_text
+            .as_ref()
+            .map(|c| c.chars().count() as u32)
+            .unwrap_or(0);
+        let make_cost = |stt_model: String,
+                         stt_cost_usd: f32,
+                         bytes_sent: u64,
+                         bytes_received: u64,
+                         timings: crate::history::Timings| CostInfo {
+            audio_seconds,
+            stt_cost_usd,
+            stt_model: Some(stt_model),
+            refine_model: None,
+            refine_input_tokens: None,
+            refine_output_tokens: None,
+            refine_cost_usd: None,
+            bytes_sent,
+            bytes_received,
+            context_used,
+            context_chars,
+            app_rule_name: app_rule_name.clone(),
+            timings,
+        };
+
+        // Live paste mode: the deltas are already in the target field.
+        if matches!(paste_mode, PasteMode::Live) {
+            if let Some((full, model)) = live_result.take() {
+                // Type only what the final transcript adds. If it disagrees
+                // with what was typed, leave the field alone.
+                let typed_cmp = typed_live.trim_start();
+                let rest = full.strip_prefix(typed_cmp).map(str::to_string).or_else(|| {
+                    full.strip_prefix(typed_cmp.trim_end())
+                        .map(|r| r.trim_start().to_string())
+                });
+                let final_text = match rest {
+                    Some(rest) => {
+                        if !rest.is_empty() {
+                            use crate::inject::Keystroke;
+                            match inject::EnigoKeystroke::new() {
+                                Ok(mut ks) => {
+                                    if let Err(e) = ks.type_text(&rest) {
+                                        tracing::warn!(error = %e, "live: typing remainder failed");
+                                    }
+                                }
+                                Err(e) => tracing::warn!(error = %e, "live: keystroke init failed"),
+                            }
+                        }
+                        full
+                    }
+                    None => {
+                        tracing::info!("live: final transcript differs from typed text, keeping typed");
+                        typed_live
+                    }
+                };
+                timings.total_ms = Some(stop_started_at.elapsed().as_millis() as u64);
+                if !final_text.is_empty() {
+                    let cost = make_cost(model, stt_cost_usd, bytes_sent, bytes_received, timings);
+                    self.history
+                        .append(final_text.clone(), final_text, None, cost);
+                }
+                tracing::info!("live: done");
+                (self.on_event)(PipelineEvent::Done);
+                return;
+            }
+            if !typed_live.trim().is_empty() {
+                // The session died after text was typed. Keep what is in the
+                // field; re-transcribing would duplicate it.
+                let reason = timings
+                    .live_fallback_reason
+                    .clone()
+                    .unwrap_or_else(|| "session failed".into());
+                timings.total_ms = Some(stop_started_at.elapsed().as_millis() as u64);
+                let model = self.settings.lock().await.live_model.clone();
+                let cost = make_cost(model, stt_cost_usd, bytes_sent, bytes_received, timings);
+                self.history
+                    .append(typed_live.clone(), typed_live, None, cost);
+                (self.on_event)(PipelineEvent::Error {
+                    message: format!("realtime: {reason}"),
+                });
+                return;
+            }
+            // Nothing was typed: fall through to the batch path and paste.
+        }
+
+        let (raw, stt_model_name) = match live_result {
+            Some((text, model)) => (text, model),
+            None => {
+                let batch = match self
+                    .transcribe_batch(
+                        &samples,
+                        sample_rate,
+                        channels,
+                        &stt_prompt,
+                        &effective_language,
+                        &mut timings,
+                    )
+                    .await
+                {
+                    Some(b) => b,
+                    None => return,
+                };
+                if self.check_cancel() {
+                    return;
+                }
+                bytes_sent += batch.bytes_sent;
+                bytes_received += batch.bytes_received;
+                let model = self.settings.lock().await.stt_model.clone();
+                stt_cost_usd +=
+                    pricing::transcription_cost_usd(&model, audio_seconds, &batch.text);
+                (batch.text, model)
+            }
+        };
+        if raw.is_empty() && timings.stt_ms.is_none() {
+            // The live session heard nothing in a very short recording.
+            (self.on_event)(PipelineEvent::Done);
+            return;
+        }
+        let cost = make_cost(stt_model_name, stt_cost_usd, bytes_sent, bytes_received, timings);
+        // Live paste mode never refines, also not on its batch fallback.
+        let allow_refine = !matches!(paste_mode, PasteMode::Live);
+        self.finish_with_raw(
+            raw,
+            cost,
+            context_text,
+            paste_mode,
+            allow_refine,
+            stop_started_at,
+        )
+        .await;
     }
 
     fn check_cancel(&self) -> bool {
@@ -558,48 +914,24 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         }
     }
 
-    async fn process(
-        self: Arc<Self>,
-        samples: Vec<i16>,
+    /// Batch transcription of the buffered recording: downsample, split at
+    /// silence, upload each chunk. Returns `None` if it was cancelled or
+    /// failed; the matching event has been emitted in that case.
+    async fn transcribe_batch(
+        &self,
+        samples: &[i16],
         sample_rate: u32,
         channels: u16,
-        glossary: String,
-        effective_language: Option<String>,
-        app_rule_name: Option<String>,
-        recording_ms: u64,
-        total_started_at: Instant,
-    ) {
-        tracing::info!(samples = samples.len(), "process: starting");
-        let mut timings = crate::history::Timings {
-            recording_ms: Some(recording_ms),
-            ..Default::default()
-        };
+        whisper_prompt: &Option<String>,
+        effective_language: &Option<String>,
+        timings: &mut crate::history::Timings,
+    ) -> Option<BatchTranscript> {
+        tracing::info!(samples = samples.len(), "batch: starting");
         let preprocess_start = Instant::now();
-        let captured = self.context_store.take();
-        let whisper_prompt: Option<String> = match (
-            !glossary.is_empty(),
-            captured.as_ref().map(|c| {
-                crate::context::truncate_for_whisper_prompt(&c.text)
-            }),
-        ) {
-            (false, None) => None,
-            (true, None) => Some(glossary.clone()),
-            (false, Some(c)) => Some(c),
-            (true, Some(c)) => Some(format!("{glossary}\n\n{c}")),
-        };
-        let refine_ctx_owned: Option<String> = captured.as_ref().map(|c| c.text.clone());
-        let context_chars: u32 = captured
-            .as_ref()
-            .map(|c| c.text.chars().count() as u32)
-            .unwrap_or(0);
-        let context_used_flag = captured.is_some();
-        if context_used_flag {
-            (self.on_event)(PipelineEvent::ContextConsumed);
-        }
-        // Always downsample to 16 kHz mono before upload — Whisper internally
+        // Always downsample to 16 kHz mono before upload. Whisper internally
         // resamples there anyway, so it's lossless for accuracy and keeps the
         // file size predictable (1.92 MB/min).
-        let mono = to_16k_mono(&samples, sample_rate, channels);
+        let mono = to_16k_mono(samples, sample_rate, channels);
         let chunks = split_for_upload(&mono, 16_000, UPLOAD_CHUNK_SECS, UPLOAD_CHUNK_FLEX_SECS);
         let audio_secs = mono.len() as f32 / 16_000.0;
         timings.preprocess_ms = Some(preprocess_start.elapsed().as_millis() as u64);
@@ -610,7 +942,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         if chunks.len() > 1 {
             tracing::info!(
                 chunks = chunks.len(),
-                total_seconds = mono.len() as f32 / 16_000.0,
+                total_seconds = audio_secs,
                 "process: long recording, splitting into chunks"
             );
         }
@@ -620,7 +952,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let mut total_bytes_received: u64 = 0;
         for (idx, chunk) in chunks.iter().enumerate() {
             if self.check_cancel() {
-                return;
+                return None;
             }
             let wav = match encode_wav(chunk, 16_000, 1) {
                 Ok(b) => b,
@@ -628,7 +960,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     (self.on_event)(PipelineEvent::Error {
                         message: format!("encode chunk {idx}: {e}"),
                     });
-                    return;
+                    return None;
                 }
             };
             const WHISPER_MAX_BYTES: usize = 25 * 1024 * 1024;
@@ -650,7 +982,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     let path = dir.join(format!("oversize-{ts}-{idx}.wav"));
                     let _ = std::fs::write(&path, &wav);
                 }
-                return;
+                return None;
             }
             let wav_for_cache = wav.clone();
             total_bytes_sent += wav.len() as u64;
@@ -679,14 +1011,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     (self.on_event)(PipelineEvent::Error {
                         message: "Invalid OpenAI API key".into(),
                     });
-                    return;
+                    return None;
                 }
                 Err(SttError::MissingKey) => {
                     tracing::warn!("process: no openai key set");
                     (self.on_event)(PipelineEvent::Error {
                         message: "Set your OpenAI API key in Settings".into(),
                     });
-                    return;
+                    return None;
                 }
                 Err(e) => {
                     tracing::warn!(idx, error = %e, "process: whisper chunk failed");
@@ -707,7 +1039,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     (self.on_event)(PipelineEvent::Error {
                         message: format!("transcription failed (chunk {}): {e}", idx + 1),
                     });
-                    return;
+                    return None;
                 }
             };
             if !combined.is_empty() && !text.is_empty() {
@@ -715,38 +1047,34 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
             combined.push_str(text.trim());
         }
-        let raw = combined;
-        let wav_bytes = total_bytes_sent;
         timings.stt_ms = Some(stt_start.elapsed().as_millis() as u64);
-        if self.check_cancel() {
-            return;
-        }
-        let preset_opt: Option<Preset> = {
+        Some(BatchTranscript {
+            text: combined,
+            bytes_sent: total_bytes_sent,
+            bytes_received: total_bytes_received,
+        })
+    }
+
+    /// Refine (if the active preset asks for it) and deliver the text to the
+    /// target field, then record the dictation in the history.
+    async fn finish_with_raw(
+        self: Arc<Self>,
+        raw: String,
+        mut cost: CostInfo,
+        refine_ctx_owned: Option<String>,
+        paste_mode: PasteMode,
+        allow_refine: bool,
+        total_started_at: Instant,
+    ) {
+        let preset_opt: Option<Preset> = if allow_refine {
             let s = self.settings.lock().await;
             s.presets.active().cloned()
+        } else {
+            None
         };
         let raw_for_history = raw.clone();
         let preset_name = preset_opt.as_ref().map(|p| p.name.clone());
-        let stt_model_name = self.settings.lock().await.stt_model.clone();
-        let mut cost = CostInfo {
-            audio_seconds: samples.len() as f32 / (sample_rate.max(1) as f32 * channels.max(1) as f32),
-            stt_cost_usd: 0.0,
-            stt_model: Some(stt_model_name.clone()),
-            refine_model: None,
-            refine_input_tokens: None,
-            refine_output_tokens: None,
-            refine_cost_usd: None,
-            bytes_sent: wav_bytes,
-            bytes_received: total_bytes_received,
-            context_used: context_used_flag,
-            context_chars,
-            app_rule_name: app_rule_name.clone(),
-            timings: timings.clone(),
-        };
-        cost.stt_cost_usd =
-            pricing::transcription_cost_usd(&stt_model_name, cost.audio_seconds, &raw);
 
-        let paste_mode = self.settings.lock().await.paste_mode;
         let should_stream = matches!(paste_mode, PasteMode::Streaming)
             && preset_opt
                 .as_ref()
