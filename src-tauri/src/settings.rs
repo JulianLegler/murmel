@@ -10,8 +10,9 @@ pub enum PasteMode {
     Clipboard,
     /// Type the refined text character by character as the LLM streams.
     Streaming,
-    /// Stream audio to OpenAI Realtime API and type transcript deltas live
-    /// while the user is still speaking. Skips the refine step.
+    /// Type the live transcript deltas into the target field while the user
+    /// is still speaking. Always uses the realtime session, regardless of
+    /// `live_transcription`. Skips the refine step.
     Live,
 }
 
@@ -97,6 +98,14 @@ pub struct Settings {
     pub start_hidden: bool,
     #[serde(default)]
     pub tts: TtsSettings,
+    /// Stream audio to the OpenAI Realtime API while recording, so the
+    /// transcript is ready at release and can be previewed in the overlay.
+    /// Off means the pure batch path.
+    #[serde(default = "default_live_transcription")]
+    pub live_transcription: bool,
+    /// Realtime transcription model used for the live session.
+    #[serde(default = "default_live_model")]
+    pub live_model: String,
     pub presets: crate::presets::PresetStore,
     #[serde(default)]
     pub app_rules: crate::app_rules::AppRulesStore,
@@ -108,6 +117,14 @@ fn default_context_capture_enabled() -> bool {
 
 fn default_idle_minimize_timeout_ms() -> u64 {
     3000
+}
+
+fn default_live_transcription() -> bool {
+    true
+}
+
+fn default_live_model() -> String {
+    "gpt-live-transcribe".into()
 }
 
 impl Default for Settings {
@@ -133,6 +150,8 @@ impl Default for Settings {
             idle_minimize_timeout_ms: 3000,
             start_hidden: false,
             tts: TtsSettings::default(),
+            live_transcription: default_live_transcription(),
+            live_model: default_live_model(),
             presets,
             app_rules: crate::app_rules::AppRulesStore::default(),
         }

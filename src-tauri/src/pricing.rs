@@ -31,6 +31,8 @@ pub fn whisper_cost_usd(seconds: f32) -> f32 {
 ///   whisper-1                : $0.006 / min
 ///   gpt-4o-transcribe        : $0.006 / min
 ///   gpt-4o-mini-transcribe   : $0.003 / min
+///   gpt-live-transcribe      : $0.017 / min
+///   gpt-transcribe           : $0.0045 / min
 ///
 /// `output` is currently unused — it's accepted to leave room for a
 /// per-token model later without churning callers.
@@ -45,6 +47,8 @@ fn transcription_per_minute(model: &str) -> f32 {
         "whisper-1" => 0.006,
         "gpt-4o-transcribe" => 0.006,
         "gpt-4o-mini-transcribe" => 0.003,
+        "gpt-live-transcribe" => 0.017,
+        "gpt-transcribe" => 0.0045,
         _ => 0.006,
     }
 }

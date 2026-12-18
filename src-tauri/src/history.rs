@@ -38,12 +38,16 @@ pub struct Timings {
     /// End-to-end from "user released hotkey" to "paste / stream done".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_ms: Option<u64>,
-    /// Live mode: WebSocket open + transcription_session.update.
+    /// Live session: WebSocket open + session.update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_connect_ms: Option<u64>,
     /// Live mode: stop_recording → close (commit + flush window).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalize_ms: Option<u64>,
+    /// Set when a live session was attempted but the batch path produced the
+    /// text; holds the reason (connect failure, server error, timeout, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_fallback_reason: Option<String>,
 }
 
 impl Default for HistoryKind {
