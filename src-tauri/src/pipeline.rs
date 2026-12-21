@@ -40,6 +40,20 @@ pub enum PipelineEvent {
     Cancelled,
     Error { message: String },
     ContextConsumed,
+    /// The foreground window changed between the end of the dictation and
+    /// the paste, so the text was not (fully) inserted. It is in the history
+    /// entry `entry_id`; the overlay offers to copy it to the clipboard.
+    FocusChanged { entry_id: String },
+}
+
+/// True when focus has demonstrably left `target`, the window that was in
+/// front when the user finished speaking. No target (unknown at release)
+/// means there is nothing to compare against, so the paste goes ahead.
+fn focus_moved(target: Option<isize>) -> bool {
+    match target {
+        Some(t) => crate::foreground::foreground_hwnd() != Some(t),
+        None => false,
+    }
 }
 
 /// Whisper API turnaround estimate. Empirical from production logs:
@@ -620,6 +634,10 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
 
     async fn stop_recording(self: Arc<Self>, active: ActiveRecording) {
         let stop_started_at = Instant::now();
+        // The window in front at release is where the text belongs. Focus
+        // can still be stolen while transcribing/refining (a popup, an agent
+        // driving the desktop); the paste step checks against this.
+        let target_window = crate::foreground::foreground_hwnd();
         let recording_ms = active.started.elapsed().as_millis() as u64;
         // Stop the level-event ticker before any subsequent state event so
         // it cannot bounce a stale `Recording` event past us and re-register
@@ -669,6 +687,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 recording_started_at,
                 recording_ms,
                 stop_started_at,
+                target_window,
             )
             .await;
         });
@@ -692,6 +711,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         recording_started_at: Instant,
         recording_ms: u64,
         stop_started_at: Instant,
+        target_window: Option<isize>,
     ) {
         let audio_seconds =
             samples.len() as f32 / (sample_rate.max(1) as f32 * channels.max(1) as f32);
@@ -905,6 +925,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             paste_mode,
             allow_refine,
             stop_started_at,
+            target_window,
         )
         .await;
     }
@@ -1069,6 +1090,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         paste_mode: PasteMode,
         allow_refine: bool,
         total_started_at: Instant,
+        target_window: Option<isize>,
     ) {
         let preset_opt: Option<Preset> = if allow_refine {
             let s = self.settings.lock().await;
@@ -1108,7 +1130,13 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         }
                     };
                     use crate::inject::Keystroke;
+                    // `typed` is what reached the target window, `full` the
+                    // whole refined text. They differ once focus moved away:
+                    // typing stops, but the stream is still read to the end
+                    // so the full text can be offered for copying.
                     let mut typed = String::new();
+                    let mut full = String::new();
+                    let mut focus_lost = false;
                     let mut had_first = false;
                     while let Some(item) = rx.recv().await {
                         if self.cancel.swap(false, Ordering::AcqRel) {
@@ -1125,6 +1153,18 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                     tracing::info!("process: streaming first chunk");
                                 }
                                 cost.bytes_received += content.len() as u64;
+                                full.push_str(&content);
+                                if focus_lost {
+                                    continue;
+                                }
+                                if focus_moved(target_window) {
+                                    tracing::warn!(
+                                        typed_len = typed.len(),
+                                        "focus moved to another window, stopped typing"
+                                    );
+                                    focus_lost = true;
+                                    continue;
+                                }
                                 if let Err(e) = ks.type_text(&content) {
                                     tracing::warn!(error = %e, "type_text failed mid-stream");
                                     break;
@@ -1146,17 +1186,21 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                 (self.on_event)(PipelineEvent::Error {
                                     message: format!("refine stream: {e}"),
                                 });
-                                if !typed.is_empty() {
+                                let kept = if focus_lost { full } else { typed };
+                                if !kept.is_empty() {
                                     cost.timings.refine_ms =
                                         Some(refine_start.elapsed().as_millis() as u64);
                                     cost.timings.total_ms =
                                         Some(total_started_at.elapsed().as_millis() as u64);
-                                    self.history.append(
+                                    let entry_id = self.history.append(
                                         raw_for_history,
-                                        typed,
+                                        kept,
                                         preset_name,
                                         cost,
                                     );
+                                    if focus_lost {
+                                        (self.on_event)(PipelineEvent::FocusChanged { entry_id });
+                                    }
                                 }
                                 return;
                             }
@@ -1166,10 +1210,15 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         Some(refine_start.elapsed().as_millis() as u64);
                     cost.timings.total_ms =
                         Some(total_started_at.elapsed().as_millis() as u64);
-                    self.history
-                        .append(raw_for_history, typed.clone(), preset_name, cost);
+                    let kept = if focus_lost { full } else { typed.clone() };
+                    let entry_id =
+                        self.history.append(raw_for_history, kept, preset_name, cost);
                     tracing::info!(typed_len = typed.len(), "process: stream done");
-                    (self.on_event)(PipelineEvent::Done);
+                    if focus_lost {
+                        (self.on_event)(PipelineEvent::FocusChanged { entry_id });
+                    } else {
+                        (self.on_event)(PipelineEvent::Done);
+                    }
                     return;
                 }
                 Err(RefineError::Auth) | Err(RefineError::MissingKey) => {
@@ -1183,6 +1232,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         preset_name,
                         cost,
                         Some(total_started_at),
+                        target_window,
                     )
                     .await;
                     return;
@@ -1195,6 +1245,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         preset_name,
                         cost,
                         Some(total_started_at),
+                        target_window,
                     )
                     .await;
                     return;
@@ -1258,6 +1309,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             preset_name,
             cost,
             Some(total_started_at),
+            target_window,
         )
         .await;
     }
@@ -1265,6 +1317,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
     /// Refine selected text directly — bypasses recording. Triggered when the
     /// hotkey is pressed while text is highlighted in the foreground app.
     async fn refine_selection(self: Arc<Self>, raw: String) {
+        // Runs right after the hotkey press, so this is the window holding
+        // the selection that the refined text replaces.
+        let target_window = crate::foreground::foreground_hwnd();
         let preset_opt: Option<Preset> = {
             let s = self.settings.lock().await;
             s.presets.active().cloned()
@@ -1347,7 +1402,8 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 return;
             }
         };
-        self.clipboard_paste(raw, final_text, preset_name, cost, None).await;
+        self.clipboard_paste(raw, final_text, preset_name, cost, None, target_window)
+            .await;
     }
 
     async fn clipboard_paste(
@@ -1357,7 +1413,22 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         preset_name: Option<String>,
         mut cost: CostInfo,
         total_started_at: Option<Instant>,
+        target_window: Option<isize>,
     ) {
+        if focus_moved(target_window) {
+            tracing::warn!(
+                text_len = final_text.len(),
+                "focus moved to another window, not pasting"
+            );
+            if let Some(t0) = total_started_at {
+                cost.timings.total_ms = Some(t0.elapsed().as_millis() as u64);
+            }
+            let entry_id = self
+                .history
+                .append(raw_for_history, final_text, preset_name, cost);
+            (self.on_event)(PipelineEvent::FocusChanged { entry_id });
+            return;
+        }
         let mut cb = match inject::ArboardClipboard::new() {
             Ok(c) => c,
             Err(e) => {

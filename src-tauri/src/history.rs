@@ -182,7 +182,7 @@ impl HistoryStore {
         final_text: String,
         preset_name: Option<String>,
         cost: CostInfo,
-    ) {
+    ) -> String {
         let entry = HistoryEntry {
             id: Uuid::new_v4().to_string(),
             timestamp: now_secs(),
@@ -212,6 +212,7 @@ impl HistoryStore {
         if let Err(e) = insert_one(&conn, &entry) {
             tracing::warn!(error = %e, "history insert failed");
         }
+        entry.id
     }
 
     pub fn append_tts(&self, meta: TtsMeta) {

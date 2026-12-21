@@ -1385,7 +1385,8 @@ pub fn run() {
                         }
                         PipelineEvent::Done
                         | PipelineEvent::Cancelled
-                        | PipelineEvent::Error { .. } => {
+                        | PipelineEvent::Error { .. }
+                        | PipelineEvent::FocusChanged { .. } => {
                             recording_state.store(false, Ordering::Release);
                             Some(false)
                         }

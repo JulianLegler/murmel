@@ -12,7 +12,8 @@
     | { kind: "done" }
     | { kind: "cancelled" }
     | { kind: "error"; message: string }
-    | { kind: "context_consumed" };
+    | { kind: "context_consumed" }
+    | { kind: "focus_changed"; entry_id: string };
 
   const BAR_COUNT = 18;
   let status = $state("Ready");
@@ -50,6 +51,28 @@
   let updateInfo = $state<UpdateInfo | null>(null);
   let updateHint = $state(false);
   let updating = $state(false);
+  // Focus left the target window before the paste, so the text was not
+  // inserted. Holds the history entry to copy; the warning stays until the
+  // user copies, dismisses, or starts the next recording.
+  let rescueEntryId = $state<string | null>(null);
+
+  async function copyRescued(e: MouseEvent) {
+    e.stopPropagation();
+    if (!rescueEntryId) return;
+    try {
+      await api.copyHistoryEntry(rescueEntryId);
+      rescueEntryId = null;
+      show("Copied, paste with Ctrl+V", 2500);
+    } catch (err) {
+      show(`⚠ Copy failed: ${err}`, 4000);
+    }
+  }
+
+  function dismissRescue(e: MouseEvent) {
+    e.stopPropagation();
+    rescueEntryId = null;
+    show("Ready");
+  }
 
   function offerUpdate(info: UpdateInfo) {
     updateInfo = info;
@@ -323,6 +346,7 @@
               ? `Recording (sel: ${selectionChars})…`
               : "Recording…");
             recording = true;
+            rescueEntryId = null;
             if (!updating) updateHint = false;
             previewText = "";
             resetHistory();
@@ -362,6 +386,15 @@
           resetHistory();
           stopProgress();
           show("Cancelled", 1200);
+          break;
+        case "focus_changed":
+          recording = false;
+          previewText = "";
+          selectionChars = 0;
+          resetHistory();
+          stopProgress();
+          rescueEntryId = p.entry_id;
+          show("⚠ Window changed, not pasted");
           break;
         case "context_consumed":
           contextPreview = null;
@@ -454,6 +487,7 @@
       !menuOpen &&
       !recording &&
       !updateHint &&
+      !rescueEntryId &&
       !pillHovered;
     clearIdleTimer();
     if (idle) {
@@ -513,10 +547,10 @@
   const busy = $derived(recording || phase !== "idle");
 
   /** With the pill switched off, only the bare level meter ever appears. */
-  const chromeless = $derived(!pillEnabled);
+  const chromeless = $derived(!pillEnabled && !rescueEntryId);
 
   /** Nothing at all to draw: pill off and nothing happening. */
-  const showPill = $derived(pillEnabled || busy);
+  const showPill = $derived(pillEnabled || busy || rescueEntryId !== null);
 
   /**
    * Narrow form — status text, mode chip, preset picker and divider drop out,
@@ -564,6 +598,23 @@
         <div class="progress" class:refine={phase === "refining"}>
           <div class="progress-fill" style="width: {progress * 100}%"></div>
         </div>
+      {/if}
+      {#if rescueEntryId && !recording}
+        <button
+          class="chip rescue-btn"
+          title="Text in die Zwischenablage kopieren, dann im richtigen Fenster mit Strg+V einfügen"
+          onclick={copyRescued}
+        >
+          📋 Copy
+        </button>
+        <button
+          class="chip rescue-close"
+          title="Verwerfen (der Text bleibt in der History)"
+          aria-label="Verwerfen"
+          onclick={dismissRescue}
+        >
+          ✕
+        </button>
       {/if}
       {#if updateHint && updateInfo && !recording}
         <button
@@ -932,6 +983,17 @@
   .update-btn:disabled {
     cursor: default;
     opacity: 0.8;
+  }
+  .rescue-btn {
+    background: oklch(0.80 0.15 75 / 0.16);
+    border-color: oklch(0.80 0.15 75 / 0.40);
+    color: oklch(0.92 0.09 75);
+  }
+  .rescue-btn:hover {
+    background: oklch(0.80 0.15 75 / 0.28);
+  }
+  .rescue-close {
+    padding: 4px 8px;
   }
   .update-dot {
     width: 6px;

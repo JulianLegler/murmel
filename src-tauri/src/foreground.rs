@@ -55,3 +55,22 @@ pub fn focused_exe_name() -> Option<String> {
 pub fn focused_exe_name() -> Option<String> {
     None
 }
+
+/// Raw handle of the current foreground window, or `None` if there is none
+/// (e.g. while the desktop switches). Used to notice that focus moved to
+/// another window between the end of a dictation and the paste.
+#[cfg(windows)]
+pub fn foreground_hwnd() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        None
+    } else {
+        Some(hwnd.0 as isize)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_hwnd() -> Option<isize> {
+    None
+}
