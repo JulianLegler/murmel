@@ -92,9 +92,15 @@ pub struct Pipeline<E: Fn(PipelineEvent) + Send + Sync + 'static> {
 /// State shared between the live-session task and the pipeline. The task
 /// writes, `finish_recording` reads once the session has ended.
 struct LiveShared {
-    /// Concatenated transcript deltas received so far. In Live paste mode
-    /// this is exactly what has been typed into the target field.
+    /// Concatenated transcript deltas received so far.
     transcript: std::sync::Mutex<String>,
+    /// Live paste mode: exactly what has been typed into the target field.
+    /// Lags behind `transcript` while a modifier key is held.
+    typed: std::sync::Mutex<String>,
+    /// While true, the session task types deltas (Live paste mode only).
+    /// Cleared at hotkey release; from then on `finish_recording` types the
+    /// rest of the final transcript.
+    typing_on: AtomicBool,
     /// Authoritative final transcript from the server's `completed` event.
     completed: std::sync::Mutex<Option<String>>,
     /// First reason the session became unusable (connect failure, server
@@ -117,9 +123,11 @@ struct LiveShared {
 }
 
 impl LiveShared {
-    fn new(preview_on: bool) -> Self {
+    fn new(preview_on: bool, typing_on: bool) -> Self {
         Self {
             transcript: std::sync::Mutex::new(String::new()),
+            typed: std::sync::Mutex::new(String::new()),
+            typing_on: AtomicBool::new(typing_on),
             completed: std::sync::Mutex::new(None),
             failure: std::sync::Mutex::new(None),
             ended: tokio::sync::Notify::new(),
@@ -449,7 +457,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         tracing::info!(live = use_live, "recording started");
 
         let live = if use_live {
-            let shared = Arc::new(LiveShared::new(!type_live));
+            let shared = Arc::new(LiveShared::new(!type_live, type_live));
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<LiveCmd>();
             tokio::task::spawn_local(Self::run_live_session(
                 self.on_event.clone(),
@@ -545,9 +553,35 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             }
         };
 
+        // Live paste mode: deltas not typed yet because a modifier key is
+        // held (push-to-talk keeps e.g. Ctrl down, and typing into a field
+        // with Ctrl held loses the text). Flushed once the keys are up.
+        let mut pending = String::new();
+        let flush = |pending: &mut String, ks: &mut Option<inject::EnigoKeystroke>| {
+            let Some(ks) = ks.as_mut() else { return };
+            if pending.is_empty()
+                || !shared.typing_on.load(Ordering::Acquire)
+                || inject::modifiers_held()
+            {
+                return;
+            }
+            if let Err(e) = ks.type_text(pending) {
+                tracing::warn!(error = %e, "live type_text failed");
+            }
+            if let Ok(mut t) = shared.typed.lock() {
+                t.push_str(pending);
+            }
+            pending.clear();
+        };
+        let mut flush_tick = tokio::time::interval(Duration::from_millis(30));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         let mut audio_open = true;
         loop {
             tokio::select! {
+                _ = flush_tick.tick(), if !pending.is_empty() => {
+                    flush(&mut pending, &mut ks);
+                }
                 chunk = chunk_rx.recv(), if audio_open => {
                     match chunk {
                         Some(c) => send_chunk(c),
@@ -586,10 +620,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                                     *g = Some(Instant::now());
                                 }
                             }
-                            if let Some(ks) = ks.as_mut() {
-                                if let Err(e) = ks.type_text(&s) {
-                                    tracing::warn!(error = %e, "live type_text failed");
-                                }
+                            if ks.is_some() && shared.typing_on.load(Ordering::Acquire) {
+                                pending.push_str(&s);
+                                flush(&mut pending, &mut ks);
                             }
                             let tail = match shared.transcript.lock() {
                                 Ok(mut t) => {
@@ -647,6 +680,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let channels = active.rec.channels();
         let live = active.live;
         let recording_started_at = active.started;
+        // From here on the session task types nothing more: whatever it has
+        // not typed yet is typed by `finish_recording` from the final
+        // transcript, so the two can never overlap or duplicate text.
+        if let Some(live) = &live {
+            live.shared.typing_on.store(false, Ordering::Release);
+        }
         let samples = active.rec.stop();
         let ms = duration_ms(&samples, sample_rate, channels);
         tracing::info!(ms, sample_rate, channels, "recording stopped");
@@ -743,7 +782,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             let failure = live.shared.failure.lock().ok().and_then(|f| f.clone());
             typed_live = live
                 .shared
-                .transcript
+                .typed
                 .lock()
                 .map(|t| t.clone())
                 .unwrap_or_default();
@@ -833,6 +872,12 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     Some(rest) => {
                         if !rest.is_empty() {
                             use crate::inject::Keystroke;
+                            // The hotkey's modifier may still be down (e.g.
+                            // Space released before Ctrl); typing then would
+                            // be eaten by the target app.
+                            if !inject::wait_modifiers_released(Duration::from_secs(5)).await {
+                                tracing::warn!("live: modifier still held, typing remainder anyway");
+                            }
                             match inject::EnigoKeystroke::new() {
                                 Ok(mut ks) => {
                                     if let Err(e) = ks.type_text(&rest) {

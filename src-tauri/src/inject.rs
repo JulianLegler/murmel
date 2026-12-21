@@ -65,6 +65,38 @@ impl Keystroke for EnigoKeystroke {
     }
 }
 
+/// True while the user physically holds Ctrl, Shift, Alt or a Windows key.
+/// Text typed via `SendInput` in that state is combined with the held
+/// modifier by the target app: Chromium/Electron editors drop the characters
+/// or run shortcuts instead. Push-to-talk with a hotkey like Ctrl+Space holds
+/// such a modifier for the whole recording.
+#[cfg(windows)]
+pub fn modifiers_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    let down = |vk: u16| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+    down(VK_CONTROL.0) || down(VK_SHIFT.0) || down(VK_MENU.0) || down(VK_LWIN.0) || down(VK_RWIN.0)
+}
+
+#[cfg(not(windows))]
+pub fn modifiers_held() -> bool {
+    false
+}
+
+/// Wait (up to `max`) until no modifier key is held, so typed text is not
+/// turned into shortcuts. Returns false if the modifiers were still down.
+pub async fn wait_modifiers_released(max: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + max;
+    while modifiers_held() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    true
+}
+
 pub async fn inject(
     text: &str,
     cb: &mut dyn Clipboard,
