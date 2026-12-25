@@ -814,26 +814,19 @@ pub fn run() {
     let settings = settings;
     tracing::info!(hotkey = ?settings.hotkey, "loaded settings");
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringStore::new());
-    let openai = secrets.get(KEY_OPENAI).ok().flatten().unwrap_or_default();
     let openrouter = secrets
         .get(KEY_OPENROUTER)
         .ok()
         .flatten()
         .unwrap_or_default();
 
-    let stt = Arc::new(
-        Stt::new(SttConfig {
-            base_url: "https://api.openai.com".into(),
-            api_key: openai,
-            model: settings.stt_model.clone(),
-            language: if settings.language == "auto" {
-                None
-            } else {
-                Some(settings.language.clone())
-            },
-        })
-        .with_secret_source(secrets.clone(), KEY_OPENAI),
-    );
+    let stt = Arc::new(Stt::new(
+        SttConfig {
+            openai_base_url: "https://api.openai.com".into(),
+            mistral_base_url: "https://api.mistral.ai".into(),
+        },
+        secrets.clone(),
+    ));
     let refine = Arc::new(
         Refine::new(RefineConfig {
             base_url: "https://openrouter.ai/api".into(),

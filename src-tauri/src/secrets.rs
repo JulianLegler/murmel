@@ -77,6 +77,7 @@ pub mod fake {
 
 pub const KEY_OPENAI: &str = "openai_api_key";
 pub const KEY_OPENROUTER: &str = "openrouter_api_key";
+pub const KEY_MISTRAL: &str = "mistral_api_key";
 
 #[cfg(test)]
 mod tests {

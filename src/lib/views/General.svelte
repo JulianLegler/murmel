@@ -70,6 +70,8 @@
     { value: "gpt-4o-mini-transcribe", label: "gpt-4o-mini-transcribe", note: "Recommended — fast, $0.003/min" },
     { value: "gpt-4o-transcribe", label: "gpt-4o-transcribe", note: "Most accurate, $0.006/min" },
     { value: "whisper-1", label: "whisper-1", note: "Older, $0.006/min" },
+    { value: "voxtral-mini-transcribe-3", label: "voxtral-mini-transcribe-3", note: "Mistral, $0.0035/min" },
+    { value: "voxtral-small-transcribe-3", label: "voxtral-small-transcribe-3", note: "Mistral, most accurate, $0.004/min" },
     { value: null, label: "Custom…", note: "" },
   ];
 
@@ -254,7 +256,10 @@
     <div class="row">
       <div class="row-meta">
         <div class="row-label">STT model</div>
-        <div class="row-hint">Speech-to-text, always billed through OpenAI.</div>
+        <div class="row-hint">
+          Speech-to-text. <code>voxtral-*</code> models run on Mistral and need a Mistral key,
+          all others run on OpenAI.
+        </div>
       </div>
       <div class="row-control model-control">
         <select

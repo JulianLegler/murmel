@@ -4,28 +4,34 @@
 
   let openai = $state("");
   let openrouter = $state("");
+  let mistral = $state("");
   let status = $state("");
   let initialOpenai = $state("");
   let initialOpenrouter = $state("");
+  let initialMistral = $state("");
 
   onMount(async () => {
     openai = (await api.getApiKey("openai_api_key")) ?? "";
     openrouter = (await api.getApiKey("openrouter_api_key")) ?? "";
+    mistral = (await api.getApiKey("mistral_api_key")) ?? "";
     initialOpenai = openai;
     initialOpenrouter = openrouter;
+    initialMistral = mistral;
   });
 
   async function save() {
     await api.setApiKey("openai_api_key", openai);
     await api.setApiKey("openrouter_api_key", openrouter);
+    await api.setApiKey("mistral_api_key", mistral);
     initialOpenai = openai;
     initialOpenrouter = openrouter;
+    initialMistral = mistral;
     status = "Saved.";
     setTimeout(() => (status = ""), 1500);
   }
 
   const dirty = $derived(
-    openai !== initialOpenai || openrouter !== initialOpenrouter
+    openai !== initialOpenai || openrouter !== initialOpenrouter || mistral !== initialMistral
   );
 </script>
 
@@ -45,7 +51,7 @@
           <span class="badge">Not connected</span>
         {/if}
       </div>
-      <div class="desc">Required — Murmel uses this for transcription and (without OpenRouter) for refinement.</div>
+      <div class="desc">Required — Murmel uses this for transcription with OpenAI models, read-aloud, and (without OpenRouter) for refinement.</div>
       <div class="link-row">
         <span>Get your key at</span>
         <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer">
@@ -98,6 +104,41 @@
       type="password"
       bind:value={openrouter}
       placeholder="sk-or-…"
+      autocomplete="off"
+      spellcheck="false"
+    />
+  </div>
+</section>
+
+<section class="card">
+  <header class="card-row">
+    <div class="meta">
+      <div class="title-row">
+        <span class="provider">Mistral</span>
+        {#if mistral}
+          <span class="badge success">Connected</span>
+        {:else}
+          <span class="badge">Optional</span>
+        {/if}
+      </div>
+      <div class="desc">Optional — needed for the Voxtral speech-to-text models (pick them under General → Models).</div>
+      <div class="link-row">
+        <span>Get your key at</span>
+        <a href="https://console.mistral.ai/api-keys" target="_blank" rel="noreferrer">
+          console.mistral.ai/api-keys
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M6 3H3V13H13V10M9 3H13V7M13 3L7 9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+        </a>
+      </div>
+    </div>
+  </header>
+  <div class="key-row">
+    <input
+      class="input"
+      type="password"
+      bind:value={mistral}
+      placeholder="Mistral API key"
       autocomplete="off"
       spellcheck="false"
     />

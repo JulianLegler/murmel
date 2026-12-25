@@ -208,7 +208,7 @@
         {/if}
 
         <label class="field">
-          <span class="field-label">Glossary <span class="field-hint">— sent as Whisper's prompt to bias recognition</span></span>
+          <span class="field-label">Glossary <span class="field-hint">— sent as Whisper's prompt to bias recognition; Voxtral models get its comma-separated terms</span></span>
           <textarea
             rows="4"
             bind:value={rule.glossary}

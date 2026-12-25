@@ -6,10 +6,10 @@ use crate::{
     presets::Preset,
     realtime::{self, RealtimeEvent, RealtimeSession},
     refine::{Refine, RefineError, StreamItem},
-    secrets::{SecretStore, KEY_OPENAI},
+    secrets::SecretStore,
     selection::{is_meaningful, SelectionProber},
     settings::{PasteMode, Settings, TriggerMode},
-    stt::{Stt, SttError},
+    stt::{Stt, SttError, SttProvider, SttRequest},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -203,6 +203,9 @@ struct ActiveRecording {
     /// captured context. Sent as the prompt of the live session and of the
     /// batch upload.
     stt_prompt: Option<String>,
+    /// The resolved app-rule glossary alone (empty if none). Providers without
+    /// a free-text prompt (Mistral) get it as vocabulary terms instead.
+    glossary: String,
     /// Effective language code (app-rule > default-rule > global-setting).
     effective_language: Option<String>,
     /// Name of the most-specific app rule that contributed to the resolution
@@ -370,14 +373,21 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         self.cancel.store(false, Ordering::Release);
         self.tts_service.cancel_for_recording();
 
-        // Fail before the user starts talking: both the live session and the
-        // batch upload need the OpenAI key.
-        let key = self
-            .secrets
-            .get(KEY_OPENAI)
-            .map_err(|e| e.to_string())?
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| "Set your OpenAI API key in Settings".to_string())?;
+        // Fail before the user starts talking: the batch upload (always the
+        // fallback) needs its provider's key, and the live session, if one
+        // runs, needs the key of the live model's provider.
+        let (live_enabled, live_model, stt_model) = {
+            let s = self.settings.lock().await;
+            (s.live_transcription, s.live_model.clone(), s.stt_model.clone())
+        };
+        let type_live = matches!(paste_mode, PasteMode::Live);
+        let use_live = type_live || live_enabled;
+        self.provider_key(SttProvider::for_model(&stt_model))?;
+        let live_key = if use_live {
+            Some(self.provider_key(SttProvider::for_model(&live_model))?)
+        } else {
+            None
+        };
 
         // Sample the foreground app once and resolve the matching rule.
         // PTT does not steal focus, so the foreground here is the user's
@@ -440,13 +450,6 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             (true, Some(c)) => Some(format!("{glossary}\n\n{c}")),
         };
 
-        let (live_enabled, live_model) = {
-            let s = self.settings.lock().await;
-            (s.live_transcription, s.live_model.clone())
-        };
-        let type_live = matches!(paste_mode, PasteMode::Live);
-        let use_live = type_live || live_enabled;
-
         // The recorder starts first so no speech is lost while the socket is
         // still connecting; chunks queue in the channel until it is up.
         let (chunk_tx, chunk_rx) = mpsc::unbounded_channel::<Vec<i16>>();
@@ -458,7 +461,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         .map_err(|e| format!("microphone: {e}"))?;
         tracing::info!(live = use_live, "recording started");
 
-        let live = if use_live {
+        let live = if let Some(key) = live_key {
             let shared = Arc::new(LiveShared::new(!type_live, type_live));
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<LiveCmd>();
             tokio::task::spawn_local(Self::run_live_session(
@@ -491,9 +494,19 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             level_shutdown: level_shutdown_tx,
             paste_mode,
             stt_prompt,
+            glossary,
             effective_language,
             app_rule_name,
         })
+    }
+
+    /// The API key of `provider`, or the message telling the user to set it.
+    fn provider_key(&self, provider: SttProvider) -> Result<String, String> {
+        self.secrets
+            .get(provider.key_name())
+            .map_err(|e| e.to_string())?
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| format!("Set your {} API key in Settings", provider.label()))
     }
 
     /// Owns one realtime transcription session for the lifetime of a
@@ -711,6 +724,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         let me = self.clone();
         let paste_mode = active.paste_mode;
         let stt_prompt = active.stt_prompt;
+        let glossary = active.glossary;
         let effective_language = active.effective_language;
         let app_rule_name = active.app_rule_name;
         // Spawned so run_loop stays responsive (ESC cancel, next hotkey)
@@ -723,6 +737,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 live,
                 paste_mode,
                 stt_prompt,
+                glossary,
                 effective_language,
                 app_rule_name,
                 recording_started_at,
@@ -747,6 +762,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         live: Option<LiveCtx>,
         paste_mode: PasteMode,
         stt_prompt: Option<String>,
+        glossary: String,
         effective_language: Option<String>,
         app_rule_name: Option<String>,
         recording_started_at: Instant,
@@ -935,6 +951,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                         sample_rate,
                         channels,
                         &stt_prompt,
+                        &glossary,
                         &effective_language,
                         &mut timings,
                     )
@@ -994,12 +1011,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         sample_rate: u32,
         channels: u16,
         whisper_prompt: &Option<String>,
+        glossary: &str,
         effective_language: &Option<String>,
         timings: &mut crate::history::Timings,
     ) -> Option<BatchTranscript> {
         // Read once so every chunk, the cost and the history entry agree on
         // the model even if the setting changes mid-upload.
         let model = self.settings.lock().await.stt_model.clone();
+        let provider = SttProvider::for_model(&model);
         tracing::info!(samples = samples.len(), model = %model, "batch: starting");
         let preprocess_start = Instant::now();
         // Always downsample to 16 kHz mono before upload. Whisper internally
@@ -1068,11 +1087,14 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
             );
             let text = match self
                 .stt
-                .transcribe_with_options(
+                .transcribe_request(
                     wav,
-                    &model,
-                    whisper_prompt.as_deref(),
-                    effective_language.as_deref(),
+                    SttRequest {
+                        model: &model,
+                        prompt: whisper_prompt.as_deref(),
+                        glossary: Some(glossary).filter(|g| !g.trim().is_empty()),
+                        language: effective_language.as_deref(),
+                    },
                 )
                 .await
             {
@@ -1082,16 +1104,16 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                     t
                 }
                 Err(SttError::Auth) => {
-                    tracing::warn!("process: whisper rejected key (401)");
+                    tracing::warn!(provider = provider.label(), "process: stt rejected key (401)");
                     (self.on_event)(PipelineEvent::Error {
-                        message: "Invalid OpenAI API key".into(),
+                        message: format!("Invalid {} API key", provider.label()),
                     });
                     return None;
                 }
                 Err(SttError::MissingKey) => {
-                    tracing::warn!("process: no openai key set");
+                    tracing::warn!(provider = provider.label(), "process: no stt key set");
                     (self.on_event)(PipelineEvent::Error {
-                        message: "Set your OpenAI API key in Settings".into(),
+                        message: format!("Set your {} API key in Settings", provider.label()),
                     });
                     return None;
                 }
