@@ -70,7 +70,7 @@ impl Stt {
     }
 
     pub async fn transcribe(&self, wav: Vec<u8>) -> Result<String, SttError> {
-        self.transcribe_with_options(wav, None, self.cfg.language.as_deref())
+        self.transcribe_with_options(wav, &self.cfg.model, None, self.cfg.language.as_deref())
             .await
     }
 
@@ -79,25 +79,30 @@ impl Stt {
         wav: Vec<u8>,
         prompt: Option<&str>,
     ) -> Result<String, SttError> {
-        self.transcribe_with_options(wav, prompt, self.cfg.language.as_deref())
+        self.transcribe_with_options(wav, &self.cfg.model, prompt, self.cfg.language.as_deref())
             .await
     }
 
+    /// `model` is passed per call (instead of read from `SttConfig`) so a
+    /// model change in the settings applies to the next dictation without a
+    /// restart.
     pub async fn transcribe_with_options(
         &self,
         wav: Vec<u8>,
+        model: &str,
         prompt: Option<&str>,
         language: Option<&str>,
     ) -> Result<String, SttError> {
         let prompt_owned = prompt.map(|s| s.to_string());
         let lang_owned = language.map(|s| s.to_string());
-        self.transcribe_with_retries(wav, prompt_owned, lang_owned, 2)
+        self.transcribe_with_retries(wav, model, prompt_owned, lang_owned, 2)
             .await
     }
 
     async fn transcribe_with_retries(
         &self,
         wav: Vec<u8>,
+        model: &str,
         prompt: Option<String>,
         language: Option<String>,
         max_retries: u32,
@@ -105,7 +110,7 @@ impl Stt {
         let mut attempt = 0u32;
         loop {
             match self
-                .transcribe_once(wav.clone(), prompt.as_deref(), language.as_deref())
+                .transcribe_once(wav.clone(), model, prompt.as_deref(), language.as_deref())
                 .await
             {
                 Ok(t) => return Ok(t),
@@ -131,13 +136,14 @@ impl Stt {
     async fn transcribe_once(
         &self,
         wav: Vec<u8>,
+        model: &str,
         prompt: Option<&str>,
         language: Option<&str>,
     ) -> Result<String, SttError> {
         let key = self.resolve_key()?;
         let url = format!("{}/v1/audio/transcriptions", self.cfg.base_url);
         let mut form = reqwest::multipart::Form::new()
-            .text("model", self.cfg.model.clone())
+            .text("model", model.to_string())
             .part(
                 "file",
                 reqwest::multipart::Part::bytes(wav)

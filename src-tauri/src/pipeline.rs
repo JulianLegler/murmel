@@ -169,6 +169,8 @@ struct LiveCtx {
 
 struct BatchTranscript {
     text: String,
+    /// The STT model that produced `text`.
+    model: String,
     bytes_sent: u64,
     bytes_received: u64,
 }
@@ -946,10 +948,9 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 }
                 bytes_sent += batch.bytes_sent;
                 bytes_received += batch.bytes_received;
-                let model = self.settings.lock().await.stt_model.clone();
                 stt_cost_usd +=
-                    pricing::transcription_cost_usd(&model, audio_seconds, &batch.text);
-                (batch.text, model)
+                    pricing::transcription_cost_usd(&batch.model, audio_seconds, &batch.text);
+                (batch.text, batch.model)
             }
         };
         // Nothing was actually said: a brushed hotkey, a cough, silence.
@@ -996,7 +997,10 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         effective_language: &Option<String>,
         timings: &mut crate::history::Timings,
     ) -> Option<BatchTranscript> {
-        tracing::info!(samples = samples.len(), "batch: starting");
+        // Read once so every chunk, the cost and the history entry agree on
+        // the model even if the setting changes mid-upload.
+        let model = self.settings.lock().await.stt_model.clone();
+        tracing::info!(samples = samples.len(), model = %model, "batch: starting");
         let preprocess_start = Instant::now();
         // Always downsample to 16 kHz mono before upload. Whisper internally
         // resamples there anyway, so it's lossless for accuracy and keeps the
@@ -1066,6 +1070,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 .stt
                 .transcribe_with_options(
                     wav,
+                    &model,
                     whisper_prompt.as_deref(),
                     effective_language.as_deref(),
                 )
@@ -1120,6 +1125,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         timings.stt_ms = Some(stt_start.elapsed().as_millis() as u64);
         Some(BatchTranscript {
             text: combined,
+            model,
             bytes_sent: total_bytes_sent,
             bytes_received: total_bytes_received,
         })
