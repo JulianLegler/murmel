@@ -471,6 +471,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
                 live_model.clone(),
                 effective_language.clone(),
                 stt_prompt.clone(),
+                glossary.clone(),
                 rec.sample_rate(),
                 rec.channels(),
                 chunk_rx,
@@ -521,6 +522,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
         model: String,
         language: Option<String>,
         prompt: Option<String>,
+        glossary: String,
         sample_rate: u32,
         channels: u16,
         mut chunk_rx: mpsc::UnboundedReceiver<Vec<i16>>,
@@ -531,7 +533,7 @@ impl<E: Fn(PipelineEvent) + Send + Sync + 'static> Pipeline<E> {
 
         let ws_start = Instant::now();
         let (session, mut events) =
-            match RealtimeSession::start(key, model, language, prompt).await {
+            match RealtimeSession::start(key, model, language, prompt, glossary).await {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(error = %e, "live: connect failed");

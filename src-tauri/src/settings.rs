@@ -128,7 +128,8 @@ pub struct Settings {
     pub hotkey_shared: bool,
     #[serde(default = "default_live_transcription")]
     pub live_transcription: bool,
-    /// Realtime transcription model used for the live session.
+    /// Realtime transcription model used for the live session. The id picks
+    /// the provider: `voxtral-*` runs on Mistral, anything else on OpenAI.
     #[serde(default = "default_live_model")]
     pub live_model: String,
     pub presets: crate::presets::PresetStore,

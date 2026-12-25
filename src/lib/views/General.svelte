@@ -75,6 +75,14 @@
     { value: null, label: "Custom…", note: "" },
   ];
 
+  // Realtime models for the live session (live transcription / Live paste
+  // mode). The id picks the provider, like the STT model.
+  const LIVE_MODELS: ModelChoice[] = [
+    { value: "gpt-live-transcribe", label: "gpt-live-transcribe", note: "OpenAI, $0.017/min" },
+    { value: "voxtral-mini-transcribe-realtime-3", label: "voxtral-mini-transcribe-realtime-3", note: "Mistral, $0.008/min" },
+    { value: null, label: "Custom…", note: "" },
+  ];
+
   // Latency is what matters here, not benchmark quality — refine sits between
   // releasing the hotkey and seeing text. Reasoning-capable models can decide
   // to think first and add 10+ seconds, so the safe picks are the ones that
@@ -90,13 +98,17 @@
   // `null` = the "Custom…" entry, which reveals the text input.
   let sttCustom = $state(!STT_MODELS.some((m) => m.value === settings.stt_model));
   let refineCustom = $state(!REFINE_MODELS.some((m) => m.value === settings.refine_model));
+  let liveCustom = $state(!LIVE_MODELS.some((m) => m.value === settings.live_model));
 
-  function pickModel(kind: "stt" | "refine", e: Event) {
+  function pickModel(kind: "stt" | "live" | "refine", e: Event) {
     const v = (e.currentTarget as HTMLSelectElement).value;
     const custom = v === "";
     if (kind === "stt") {
       sttCustom = custom;
       if (!custom) settings.stt_model = v;
+    } else if (kind === "live") {
+      liveCustom = custom;
+      if (!custom) settings.live_model = v;
     } else {
       refineCustom = custom;
       if (!custom) settings.refine_model = v;
@@ -273,6 +285,29 @@
         </select>
         {#if sttCustom}
           <input class="input wide" bind:value={settings.stt_model} onchange={onchange} placeholder="model identifier" />
+        {/if}
+      </div>
+    </div>
+    <div class="row">
+      <div class="row-meta">
+        <div class="row-label">Live model</div>
+        <div class="row-hint">
+          Used while you speak, when live transcription or Live mode is on. The STT model above
+          stays the fallback if the live session fails.
+        </div>
+      </div>
+      <div class="row-control model-control">
+        <select
+          class="select"
+          value={liveCustom ? "" : settings.live_model}
+          onchange={(e) => pickModel("live", e)}
+        >
+          {#each LIVE_MODELS as m}
+            <option value={m.value ?? ""}>{m.label}{m.note ? ` — ${m.note}` : ""}</option>
+          {/each}
+        </select>
+        {#if liveCustom}
+          <input class="input wide" bind:value={settings.live_model} onchange={onchange} placeholder="model identifier" />
         {/if}
       </div>
     </div>
